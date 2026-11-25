@@ -19,6 +19,7 @@ const FILTER_PARAMS = [
 	'hasAttachments',
 	'cc',
 	'bcc',
+	'folders',
 	'sort',
 ] as const;
 
