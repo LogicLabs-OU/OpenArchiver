@@ -178,6 +178,12 @@ export function buildEmailSearchFilter(filters: SearchFilters): string | undefin
 	if (filters.bcc?.length) {
 		clauses.push(inClause('bcc', filters.bcc));
 	}
+	if (filters.minSize !== undefined) {
+		clauses.push(`sizeBytes >= ${filters.minSize}`);
+	}
+	if (filters.maxSize !== undefined) {
+		clauses.push(`sizeBytes <= ${filters.maxSize}`);
+	}
 
 	return clauses.length > 0 ? clauses.join(' AND ') : undefined;
 }
