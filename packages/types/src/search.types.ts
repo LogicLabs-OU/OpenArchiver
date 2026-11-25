@@ -46,6 +46,8 @@ export interface SearchFilters {
 	cc?: string[];
 	/** Bcc addresses to include, matched exactly. Unlike `to`, only the bcc field is checked. */
 	bcc?: string[];
+	/** Only emails in this conversation thread (the `threadId` of an archived email). */
+	threadId?: string;
 }
 
 export interface SearchQuery {
