@@ -16,6 +16,7 @@
 		"test:integration:tika": "node --test test/textExtractor.tika.test.mts",
 		"test:integration:meili-cc-bcc": "node --test --test-force-exit test/search.ccbcc.meili.test.mts",
 		"test:unit:selection": "node --test test/selectionRules.test.mts",
+		"test:integration:meili-tags": "node --test --test-force-exit test/search.tags.meili.test.mts",
 		"start:ingestion-worker": "node dist/workers/ingestion.worker.js",
 		"start:indexing-worker": "node dist/workers/indexing.worker.js",
 		"start:sync-scheduler": "node dist/jobs/schedulers/sync-scheduler.js",
