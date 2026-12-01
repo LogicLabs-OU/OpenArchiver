@@ -12,6 +12,12 @@ export type SyncState = {
 	imap?: {
 		[mailboxPath: string]: {
 			maxUid: number;
+			/**
+			 * The folder's UIDVALIDITY when `maxUid` was recorded, as a string because the value is a
+			 * bigint. A different value means the server numbered the folder anew and `maxUid` no
+			 * longer applies. Absent in state written before #525.
+			 */
+			uidValidity?: string;
 		};
 	};
 	/** One JMAP state string per mailbox: Email/changes picks up from it on the next cycle. */

@@ -89,10 +89,61 @@ const explainSessionRefusal = (isOAuth: boolean): string =>
 			'passwords or app passwords for Outlook.com - such mailboxes need the OAuth Mailbox ' +
 			'provider instead.';
 
+/**
+ * The stored maxUid of a folder if it still describes the folder on the server, otherwise 0.
+ *
+ * A UID only means something together with the folder's UIDVALIDITY. When a source moves to another
+ * server, or the server rebuilds its index, the folder is numbered anew from a low UID. A stored
+ * maxUid from before then sits above every message, the search from maxUid + 1 finds nothing, and
+ * the run reports success while new mail is skipped (#525). Starting from 0 rescans the folder;
+ * mail already archived is skipped by the Message-ID dedup.
+ *
+ * State written before #525 has no UIDVALIDITY. For it, a maxUid at or past the server's UIDNEXT
+ * cannot belong to this folder, since no message has that UID yet, so it is dropped as well.
+ */
+export function usableLastUid(
+	mailboxPath: string,
+	stored: { maxUid: number; uidValidity?: string } | undefined,
+	uidValidity: string | undefined,
+	uidNext: number | undefined
+): number {
+	const maxUid = stored?.maxUid || 0;
+	if (maxUid === 0) {
+		return 0;
+	}
+
+	let reason: string | undefined;
+	if (stored?.uidValidity !== undefined && uidValidity !== undefined) {
+		if (stored.uidValidity !== uidValidity) {
+			reason = 'UIDVALIDITY changed';
+		}
+	} else if (uidNext !== undefined && maxUid >= uidNext) {
+		reason = 'stored maxUid is at or past the folder UIDNEXT';
+	}
+
+	if (reason) {
+		logger.warn(
+			{
+				mailboxPath,
+				storedMaxUid: maxUid,
+				storedUidValidity: stored?.uidValidity,
+				uidValidity,
+				uidNext,
+				reason,
+			},
+			'IMAP folder was renumbered by the server; scanning it again from the start'
+		);
+		return 0;
+	}
+	return maxUid;
+}
+
 export class ImapConnector implements IEmailConnector {
 	/** Built lazily: with OAuth in play, constructing a client means fetching a token. */
 	private client: ImapFlow | null = null;
 	private newMaxUids: { [mailboxPath: string]: number } = {};
+	/** Each folder's UIDVALIDITY as seen this run, saved next to its maxUid (#525). */
+	private uidValidities: { [mailboxPath: string]: string } = {};
 	private statusMessage: string | undefined;
 	private options: ConnectorOptions;
 	/**
@@ -354,7 +405,16 @@ export class ImapConnector implements IEmailConnector {
 					const mailbox = await this.withRetry(
 						async () => await this.imap.mailboxOpen(mailboxPath)
 					);
-					const lastUid = syncState?.imap?.[mailboxPath]?.maxUid;
+					const uidValidity = mailbox.uidValidity?.toString();
+					if (uidValidity !== undefined) {
+						this.uidValidities[mailboxPath] = uidValidity;
+					}
+					const lastUid = usableLastUid(
+						mailboxPath,
+						syncState?.imap?.[mailboxPath],
+						uidValidity,
+						mailbox.uidNext
+					);
 
 					// Initialize with last synced UID, not the maximum UID in mailbox
 					this.newMaxUids[mailboxPath] = lastUid || 0;
@@ -582,9 +642,10 @@ export class ImapConnector implements IEmailConnector {
 	}
 
 	public getUpdatedSyncState(): SyncState {
-		const imapSyncState: { [mailboxPath: string]: { maxUid: number } } = {};
+		const imapSyncState: NonNullable<SyncState['imap']> = {};
 		for (const [path, uid] of Object.entries(this.newMaxUids)) {
-			imapSyncState[path] = { maxUid: uid };
+			const uidValidity = this.uidValidities[path];
+			imapSyncState[path] = uidValidity ? { maxUid: uid, uidValidity } : { maxUid: uid };
 		}
 		const syncState: SyncState = {
 			imap: imapSyncState,
