@@ -63,13 +63,24 @@ function sanitizeText(text: string): string {
  * has one. A 4xx means retrying the identical payload will fail identically (413 for an oversized
  * chunk, 400 for a malformed document), so it is the document's fault and counts. A 5xx is the
  * engine's, and does not.
+ *
+ * 408 and 429 are the exceptions among the 4xx: the request was cut short or throttled, which says
+ * nothing about the payload, and the same documents go through on a retry. Counted as a rejection,
+ * one 408 sent a healthy chunk into per-document isolation, which on a large index ran for days
+ * (#516).
  */
 function isDocumentRejection(error: unknown): boolean {
 	if (!(error instanceof MeiliSearchApiError)) {
 		return false;
 	}
 	const status = error.response?.status;
-	return typeof status === 'number' && status >= 400 && status < 500;
+	return (
+		typeof status === 'number' &&
+		status >= 400 &&
+		status < 500 &&
+		status !== 408 &&
+		status !== 429
+	);
 }
 
 export class IndexingService {
@@ -378,59 +389,51 @@ export class IndexingService {
 	 * - A per-document task that returns `failed` is a real poison → bump its index_attempts, and do
 	 *   NOT throw, so its healthy chunk-mates still commit.
 	 * - A thrown error is infrastructure trouble → it propagates to flushDocuments, which decides
-	 *   whether it counts. The bookkeeping below runs in a `finally` so a throw half-way through the
-	 *   loop still commits the documents already confirmed; without that, a Meilisearch restart
-	 *   mid-isolation discarded every success that preceded it and the whole chunk was rebuilt.
+	 *   whether it counts.
+	 *
+	 * Each document is recorded as soon as its own task is known. On a large index one such task
+	 * takes minutes, so a chunk can be here for hours; recorded only at the end, a process kill
+	 * part-way through lost every document already confirmed, and nothing showed progress (#516).
 	 *
 	 * @returns how many documents Meilisearch accepted.
 	 */
 	private async indexDocumentsIndividually(documents: EmailDocument[]): Promise<number> {
-		const succeeded: string[] = [];
-		const failed: string[] = [];
+		let succeeded = 0;
 
-		try {
-			for (const doc of documents) {
-				try {
-					const enqueued = await this.searchService.addDocuments('emails', [doc], 'id');
-					const task = await this.searchService.waitForTask(enqueued.taskUid);
-					if (task.status === 'succeeded') {
-						succeeded.push(doc.id);
-					} else {
-						failed.push(doc.id);
-						logger.error(
-							{ emailId: doc.id, taskUid: enqueued.taskUid, error: task.error ?? {} },
-							'Document rejected by Meilisearch; bumping index_attempts (poison)'
-						);
-					}
-				} catch (error) {
-					if (!isDocumentRejection(error)) {
-						throw error;
-					}
-					// Refused on its own, deterministically — an oversized document comes back as a
-					// 413 from the HTTP layer rather than as a failed task, so it never reaches the
-					// branch above. Counting it here is what lets the reconcile scan eventually pass
-					// over it; letting it propagate would leave it at zero attempts forever, which is
-					// the exact loop this whole mechanism exists to break.
-					failed.push(doc.id);
-					logger.error(
-						{
-							emailId: doc.id,
-							error: error instanceof Error ? error.message : String(error),
-						},
-						'Document refused by Meilisearch; bumping index_attempts (poison)'
-					);
+		for (const doc of documents) {
+			try {
+				const enqueued = await this.searchService.addDocuments('emails', [doc], 'id');
+				const task = await this.searchService.waitForTask(enqueued.taskUid);
+				if (task.status === 'succeeded') {
+					await this.markIndexed([doc.id]);
+					succeeded++;
+					continue;
 				}
+				logger.error(
+					{ emailId: doc.id, taskUid: enqueued.taskUid, error: task.error ?? {} },
+					'Document rejected by Meilisearch; bumping index_attempts (poison)'
+				);
+			} catch (error) {
+				if (!isDocumentRejection(error)) {
+					throw error;
+				}
+				// Refused on its own, deterministically — an oversized document comes back as a
+				// 413 from the HTTP layer rather than as a failed task, so it never reaches the
+				// branch above. Counting it here is what lets the reconcile scan eventually pass
+				// over it; letting it propagate would leave it at zero attempts forever, which is
+				// the exact loop this whole mechanism exists to break.
+				logger.error(
+					{
+						emailId: doc.id,
+						error: error instanceof Error ? error.message : String(error),
+					},
+					'Document refused by Meilisearch; bumping index_attempts (poison)'
+				);
 			}
-		} finally {
-			if (succeeded.length > 0) {
-				await this.markIndexed(succeeded);
-			}
-			if (failed.length > 0) {
-				await this.incrementIndexAttempts(failed);
-			}
+			await this.incrementIndexAttempts([doc.id]);
 		}
 
-		return succeeded.length;
+		return succeeded;
 	}
 
 	private async indexEmailById(emailId: string): Promise<EmailDocument | null> {
