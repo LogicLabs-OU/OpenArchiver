@@ -1447,8 +1447,14 @@ export class IngestionService {
 			}
 		}
 		for (const attachment of email.attachments) {
-			attachment.filename = stripNullBytes(attachment.filename ?? '');
-			attachment.contentType = stripNullBytes(attachment.contentType ?? '');
+			// mailparser gives `false`, not a string, for a header such as `Content-Type: ; name=x`
+			// (#509), and `?? ''` lets that through.
+			attachment.filename = stripNullBytes(
+				typeof attachment.filename === 'string' ? attachment.filename : ''
+			);
+			attachment.contentType = stripNullBytes(
+				typeof attachment.contentType === 'string' ? attachment.contentType : ''
+			);
 		}
 	}
 
