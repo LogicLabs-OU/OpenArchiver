@@ -42,11 +42,13 @@ Next, you must grant the application the specific permissions required to read u
 2.  Click the **+ Add a permission** button.
 3.  In the "Request API permissions" pane, select **Microsoft Graph**.
 4.  Select **Application permissions**. This is critical as it allows the service to run in the background without a user being signed in.
-5.  In the "Select permissions" search box, find and check the boxes for the following two permissions:
-    - `Mail.Read`
-    - `User.Read.All`
+5.  In the "Select permissions" search box, find and check the boxes for the following three permissions:
+    - `Mail.Read`, to read the mail in each mailbox.
+    - `User.Read.All`, to list the users of your organization.
+    - `MailboxSettings.Read`, to ask Exchange whether a mailbox belongs to a person or is a shared, room or equipment mailbox. The **Seats** page uses this answer. The [selection rules](./index.md#selection-rules) that skip disabled accounts or shared, room and equipment mailboxes need it too: without this permission, a source that uses those rules holds back every mailbox whose type it cannot learn, and archives none of them.
+
 6.  Click the **Add permissions** button at the bottom.
-7.  **Crucial Final Step:** You will now see the permissions in your list with a warning status. You must grant consent on behalf of your organization. Click the **"Grant admin consent for [Your Organization's Name]"** button located above the permissions table. Click **Yes** in the confirmation dialog. The status for both permissions should now show a green checkmark.
+7.  **Crucial Final Step:** You will now see the permissions in your list with a warning status. You must grant consent on behalf of your organization. Click the **"Grant admin consent for [Your Organization's Name]"** button located above the permissions table. Click **Yes** in the confirmation dialog. The status for all three permissions should now show a green checkmark.
 
 ---
 
@@ -80,6 +82,7 @@ You now have the three pieces of information required to configure the connectio
     - **Application (Client) ID:** Go to the **Overview** page of your app registration in the Entra admin center and copy this value.
     - **Directory (Tenant) ID:** This value is also on the **Overview** page.
     - **Client Secret Value:** Paste the secret **Value** (not the Secret ID) that you copied and saved in the previous step.
+    - **Selection rules (optional):** By default, every user in your tenant is archived. If you only want some of them, expand **Advanced Options** and fill in the selection rules. For example, you can skip shared mailboxes or disabled accounts. Both options need the `MailboxSettings.Read` permission from Part 2, because the mailbox type comes from Exchange. You can also add `Junk Email` and `Deleted Items` to the folders to exclude, because Microsoft 365 does not leave them out on its own. The [selection rules guide](./index.md#selection-rules) explains every option.
 
 4.  **Save Changes:**
     Click **"Save changes"**.

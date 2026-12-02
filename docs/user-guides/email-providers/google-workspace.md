@@ -111,6 +111,7 @@ Finally, you will provide the generated credentials to the application.
     - **Provider:** Select **"Google Workspace"** from the dropdown.
     - **Service Account Key (JSON):** Open the JSON file you downloaded in Part 1. Copy the entire content of the file and paste it into this text area.
     - **Impersonated Admin Email:** Enter the email address of a Super Administrator in your Google Workspace (e.g., `admin@your-domain.com`). The service will use this user's authority to discover all other users.
+    - **Selection rules (optional):** By default, every mailbox in your Google Workspace is archived. If you only want some of them, expand **Advanced Options** and fill in the selection rules. For example, you can add `*@old-domain.com` to the mailboxes to exclude, or add `CATEGORY_PROMOTIONS` to the folders to exclude so that promotional mail is not archived. The [selection rules guide](./index.md#selection-rules) explains every option.
 
 4.  **Save Changes:**
     Click **"Save changes"**.

@@ -6,6 +6,7 @@ import type {
 	MailboxUser,
 } from '@open-archiver/types';
 import type { IEmailConnector, ConnectorOptions } from '../EmailProviderFactory';
+import { folderAllowed } from '../../helpers/selectionRules';
 import { normalizeEmailAddress } from '../../helpers/emailAddress';
 import { ImapFlow } from 'imapflow';
 import { simpleParser, ParsedMail, Attachment, AddressObject, Headers } from 'mailparser';
@@ -368,6 +369,11 @@ export class ImapConnector implements IEmailConnector {
 			const processableMailboxes = mailboxes.filter((mailbox) => {
 				// Exclude mailboxes that cannot be selected.
 				if (mailbox.flags.has('\\Noselect')) {
+					return false;
+				}
+				// The source's selection rules. Only ever narrows: a rule cannot bring back
+				// Drafts, Junk or Trash, which the global settings below decide.
+				if (!folderAllowed(this.options.selectionRules ?? null, mailbox.path)) {
 					return false;
 				}
 				// Drafts, before the all-inclusive short-circuit below: that setting is about Junk

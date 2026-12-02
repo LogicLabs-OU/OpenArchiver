@@ -278,6 +278,10 @@ const options = {
 						lastSyncStartedAt: { type: 'string', format: 'date-time', nullable: true },
 						lastSyncFinishedAt: { type: 'string', format: 'date-time', nullable: true },
 						lastSyncStatusMessage: { type: 'string', nullable: true },
+						selectionRules: {
+							allOf: [{ $ref: '#/components/schemas/IngestionSelectionRules' }],
+							nullable: true,
+						},
 					},
 					required: ['id', 'name', 'provider', 'status', 'createdAt', 'updatedAt'],
 				},
@@ -310,6 +314,10 @@ const options = {
 								serviceAccountKeyJson: '{"type":"service_account",...}',
 								impersonatedAdminEmail: 'admin@example.com',
 							},
+						},
+						selectionRules: {
+							allOf: [{ $ref: '#/components/schemas/IngestionSelectionRules' }],
+							nullable: true,
 						},
 					},
 				},
@@ -390,6 +398,53 @@ const options = {
 							],
 						},
 						providerConfig: { type: 'object' },
+						selectionRules: {
+							allOf: [{ $ref: '#/components/schemas/IngestionSelectionRules' }],
+							nullable: true,
+							description:
+								'Replaces the stored rules. Send null to remove them; leave the field out to keep them.',
+						},
+					},
+				},
+				IngestionSelectionRules: {
+					type: 'object',
+					description:
+						'What a source archives. Every pattern is case-insensitive and is plain text (exact match), a wildcard (`*` any run of characters, `?` one character) or a regular expression between slashes (`/^noreply/`). Exclude wins over include; an empty include list means everything. At most 200 patterns per list and 200 characters per pattern.',
+					properties: {
+						mailboxes: {
+							type: 'object',
+							description: 'Google Workspace and Microsoft 365 only.',
+							properties: {
+								include: { type: 'array', items: { type: 'string' } },
+								exclude: { type: 'array', items: { type: 'string' } },
+								skipIf: {
+									type: 'array',
+									items: {
+										type: 'string',
+										enum: ['disabled', 'shared', 'room', 'equipment'],
+									},
+								},
+							},
+						},
+						folders: {
+							type: 'object',
+							description:
+								'Matched against the full folder path; on Google Workspace against every label name.',
+							properties: {
+								include: { type: 'array', items: { type: 'string' } },
+								exclude: { type: 'array', items: { type: 'string' } },
+							},
+						},
+						tags: {
+							type: 'object',
+							properties: {
+								exclude: { type: 'array', items: { type: 'string' } },
+							},
+						},
+					},
+					example: {
+						mailboxes: { exclude: ['*@old.example.com'], skipIf: ['disabled'] },
+						folders: { exclude: ['Junk Email', 'Deleted Items/*'] },
 					},
 				},
 				// --- Archived Emails ---

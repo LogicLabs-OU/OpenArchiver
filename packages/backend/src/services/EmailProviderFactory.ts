@@ -21,6 +21,7 @@ import { MboxConnector } from './ingestion-connectors/MboxConnector';
 import { GraphMailboxConnector } from './ingestion-connectors/GraphMailboxConnector';
 import { JmapConnector } from './ingestion-connectors/JmapConnector';
 import { OAuthTokenService } from './oauth/OAuthTokenService';
+import { compileSelectionRules, type CompiledSelectionRules } from '../helpers/selectionRules';
 
 /**
  * Options passed to connectors to control ingestion behaviour.
@@ -32,6 +33,12 @@ export interface ConnectorOptions {
 	/** When true, connectors omit attachment binary content from the
 	 *  yielded EmailObject to avoid unnecessary memory allocation. */
 	preserveOriginalFile: boolean;
+	/**
+	 * The source's compiled selection rules, or null when it has none. Connectors use the folder
+	 * rules to skip a folder before anything in it is fetched; process-mailbox checks every
+	 * fetched message again, so a connector without an early check still archives the same set.
+	 */
+	selectionRules?: CompiledSelectionRules | null;
 }
 
 // Define a common interface for all connectors
@@ -72,6 +79,7 @@ export class EmailProviderFactory {
 		const credentials = source.credentials;
 		const options: ConnectorOptions = {
 			preserveOriginalFile: source.preserveOriginalFile ?? false,
+			selectionRules: compileSelectionRules(source.selectionRules),
 		};
 
 		switch (source.provider) {

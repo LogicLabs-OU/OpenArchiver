@@ -33,6 +33,7 @@ import {
 	validateOAuthMailboxConfig,
 } from './oauth/oauthHelpers';
 import { validateJmapConfig } from './ingestion-connectors/JmapConnector';
+import { InvalidSelectionRulesError, validateSelectionRules } from '../helpers/selectionRules';
 import { mergeProviderCredentials } from './credentialMerge';
 import { ingestionQueue, indexingQueue } from '../jobs/queues';
 import { continuousSyncJobId, initialImportJobId } from '../jobs/helpers/jobIds';
@@ -215,6 +216,11 @@ export class IngestionService {
 				throw new Error(validation.message);
 			}
 		}
+		const selection = validateSelectionRules(dto.selectionRules);
+		if (!selection.ok) {
+			throw new InvalidSelectionRulesError(selection.message);
+		}
+		rest.selectionRules = selection.rules;
 
 		const encryptedCredentials = CryptoService.encryptObject(providerConfig);
 
@@ -244,6 +250,7 @@ export class IngestionService {
 			details: {
 				sourceName: newSource.name,
 				sourceType: newSource.provider,
+				...(newSource.selectionRules ? { selectionRules: newSource.selectionRules } : {}),
 			},
 		});
 
@@ -423,6 +430,16 @@ export class IngestionService {
 		const { providerConfig, ...rest } = dto;
 		const valuesToUpdate: Partial<typeof ingestionSources.$inferInsert> = { ...rest };
 
+		// Only touched when the edit carries the field; an update that leaves it out (a status
+		// change, a sync bookkeeping write) keeps the stored rules.
+		if (dto.selectionRules !== undefined) {
+			const selection = validateSelectionRules(dto.selectionRules);
+			if (!selection.ok) {
+				throw new InvalidSelectionRulesError(selection.message);
+			}
+			valuesToUpdate.selectionRules = selection.rules;
+		}
+
 		// Get the original source to compare the status later
 		const originalSource = await this.findById(id);
 
@@ -493,11 +510,18 @@ export class IngestionService {
 			await this.triggerInitialImport(decryptedSource.id);
 		}
 		if (actor && actorIp) {
-			const changedFields = Object.keys(dto).filter(
-				(key) =>
-					key !== 'providerConfig' &&
-					originalSource[key as keyof IngestionSource] !==
-						decryptedSource[key as keyof IngestionSource]
+			// Selection rules are an object, so they are compared by content: the form sends them
+			// on every save, and a reference comparison recorded a rename as a change of what is
+			// archived. Both sides come back from the same jsonb column, so key order matches.
+			const rulesChanged =
+				JSON.stringify(originalSource.selectionRules ?? null) !==
+				JSON.stringify(decryptedSource.selectionRules ?? null);
+			const changedFields = Object.keys(dto).filter((key) =>
+				key === 'selectionRules'
+					? rulesChanged
+					: key !== 'providerConfig' &&
+						originalSource[key as keyof IngestionSource] !==
+							decryptedSource[key as keyof IngestionSource]
 			);
 			if (changedFields.length > 0) {
 				await this.auditService.createAuditLog({
@@ -508,6 +532,16 @@ export class IngestionService {
 					actorIp,
 					details: {
 						changedFields,
+						// What the source archives is a compliance decision, so a change to it
+						// keeps both versions in the log rather than only the field name.
+						...(changedFields.includes('selectionRules')
+							? {
+									selectionRules: {
+										previous: originalSource.selectionRules ?? null,
+										current: decryptedSource.selectionRules ?? null,
+									},
+								}
+							: {}),
 					},
 				});
 			}
