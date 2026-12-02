@@ -120,10 +120,14 @@
 	 * The realm in the endpoint path is deliberate, not cosmetic. /common lets Microsoft
 	 * resolve an address that exists as both a personal account and a directory account to
 	 * the directory one, which owns no mailbox at all. Each preset pins one realm.
+	 *
+	 * The work or school preset can name a tenant instead of /organizations. A single-tenant
+	 * app registration needs that for the device code flow: /organizations carries no tenant,
+	 * and Microsoft refuses the request with AADSTS50059 (#503).
 	 */
 	const MICROSOFT_GRAPH_SCOPES =
 		'https://graph.microsoft.com/Mail.Read https://graph.microsoft.com/User.Read offline_access openid profile';
-	const microsoftPreset = (realm: 'consumers' | 'organizations') => ({
+	const microsoftPreset = (realm: string) => ({
 		transport: 'graph',
 		authorizationEndpoint: `https://login.microsoftonline.com/${realm}/oauth2/v2.0/authorize`,
 		tokenEndpoint: `https://login.microsoftonline.com/${realm}/oauth2/v2.0/token`,
@@ -150,10 +154,42 @@
 
 	const applyOauthPreset = (preset: string) => {
 		formData.providerConfig.preset = preset;
+		// The tenant belongs to the work or school preset only; another preset starts clean.
+		if (preset !== 'microsoft_work') {
+			oauthTenant = '';
+		}
 		const values = OAUTH_PRESETS[preset];
 		if (values) {
 			Object.assign(formData.providerConfig, values);
 		}
+		// Picking the work or school preset again must keep the tenant already typed.
+		if (preset === 'microsoft_work') {
+			handleOauthTenantInput();
+		}
+	};
+
+	/**
+	 * Directory (tenant) ID for the work or school preset. Not stored on its own: it only
+	 * goes into the endpoints, which are stored per source. Empty means /organizations.
+	 */
+	let oauthTenant = $state('');
+
+	/** A tenant GUID or a domain such as contoso.onmicrosoft.com. Nothing else may enter the URL path. */
+	const TENANT_PATTERN = /^[A-Za-z0-9][A-Za-z0-9.-]*$/;
+	const oauthTenantValid = $derived(
+		formData.provider !== 'oauth_mailbox' ||
+			formData.providerConfig.preset !== 'microsoft_work' ||
+			oauthTenant.trim() === '' ||
+			TENANT_PATTERN.test(oauthTenant.trim())
+	);
+
+	/** Re-applies the work or school endpoints with the tenant typed. A handler, not an $effect (see below). */
+	const handleOauthTenantInput = () => {
+		const tenant = oauthTenant.trim();
+		if (tenant !== '' && !TENANT_PATTERN.test(tenant)) {
+			return;
+		}
+		Object.assign(formData.providerConfig, microsoftPreset(tenant || 'organizations'));
 	};
 
 	/**
@@ -866,6 +902,26 @@
 				</p>
 			</div>
 		</div>
+		{#if formData.providerConfig.preset === 'microsoft_work'}
+			<div class="grid grid-cols-4 items-start gap-4">
+				<Label for="oauthTenant" class="pt-2 text-left"
+					>{$t('app.components.ingestion_source_form.tenant_id')}</Label
+				>
+				<div class="col-span-3">
+					<Input
+						id="oauthTenant"
+						bind:value={oauthTenant}
+						oninput={handleOauthTenantInput}
+						placeholder="organizations"
+					/>
+					<p class="text-muted-foreground mt-1 text-xs">
+						{oauthTenantValid
+							? $t('app.components.ingestion_source_form.oauth_tenant_hint')
+							: $t('app.components.ingestion_source_form.oauth_tenant_invalid')}
+					</p>
+				</div>
+			</div>
+		{/if}
 		<div class="grid grid-cols-4 items-start gap-4">
 			<Label class="pt-2 text-left"
 				>{$t('app.components.ingestion_source_form.oauth_flow')}</Label
@@ -1354,7 +1410,10 @@
 	</div>
 
 	<Dialog.Footer>
-		<Button type="submit" disabled={isSubmitting || uploadState === 'uploading'}>
+		<Button
+			type="submit"
+			disabled={isSubmitting || uploadState === 'uploading' || !oauthTenantValid}
+		>
 			{#if isSubmitting}
 				{$t('app.components.common.submitting')}
 			{:else}

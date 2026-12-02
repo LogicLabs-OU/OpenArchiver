@@ -457,6 +457,8 @@
 				"oauth_preset_outlook": "Outlook.com / Microsoft personal",
 				"oauth_preset_microsoft_work": "Microsoft work or school (single mailbox)",
 				"oauth_preset_custom": "Custom",
+				"oauth_tenant_hint": "Fill this in when your app registration allows accounts in this organizational directory only. You find the ID on the app's overview page in Microsoft Entra ID. Leave it empty if the app allows accounts in any organizational directory.",
+				"oauth_tenant_invalid": "Enter the tenant ID (a GUID) or a domain of the tenant, such as contoso.onmicrosoft.com.",
 				"oauth_transport_graph_hint": "Mail is fetched over Microsoft Graph. Microsoft refuses IMAP sessions on personal Outlook.com mailboxes at random, and Graph is unaffected.",
 				"oauth_transport_imap_hint": "Emails are fetched over IMAP using SASL XOAUTH2.",
 				"oauth_flow": "Authorization method",
