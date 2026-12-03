@@ -11,6 +11,7 @@ import { logger } from '../../config/logger';
 import { UserService } from '../../services/UserService';
 import { AuditService } from '../../services/AuditService';
 import { checkDeletionEnabled } from '../../helpers/deletionGuard';
+import { InvalidSelectionRulesError } from '../../helpers/selectionRules';
 import type { ReindexMode } from '@open-archiver/types';
 
 export class IngestionController {
@@ -133,6 +134,9 @@ export class IngestionController {
 			console.error(`Update ingestion source ${req.params.id} error:`, error);
 			if (error instanceof Error && error.message === 'Ingestion source not found') {
 				return res.status(404).json({ message: req.t('ingestion.notFound') });
+			}
+			if (error instanceof InvalidSelectionRulesError) {
+				return res.status(400).json({ message: error.message });
 			}
 			return res.status(500).json({ message: req.t('errors.internalServerError') });
 		}

@@ -8,6 +8,7 @@ import type {
 	MailboxDirectoryFacts,
 } from '@open-archiver/types';
 import type { IEmailConnector, ConnectorOptions } from '../EmailProviderFactory';
+import { folderAllowed } from '../../helpers/selectionRules';
 import { findByEmailKey } from '../../helpers/emailAddress';
 import { logger } from '../../config/logger';
 import { simpleParser, ParsedMail, Attachment, AddressObject } from 'mailparser';
@@ -481,6 +482,18 @@ export class MicrosoftConnector implements IEmailConnector {
 		try {
 			const folders = this.listAllFolders(userEmail);
 			for await (const folder of folders) {
+				// A folder the source's selection rules leave out is not listed at all.
+				if (
+					folder.id &&
+					folder.path &&
+					!folderAllowed(this.options.selectionRules ?? null, folder.path)
+				) {
+					logger.debug(
+						{ userEmail, folderName: folder.path },
+						'Folder left out by selection rules'
+					);
+					continue;
+				}
 				if (folder.id && folder.path) {
 					logger.info(
 						{ userEmail, folderId: folder.id, folderName: folder.displayName },

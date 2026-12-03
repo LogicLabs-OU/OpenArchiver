@@ -5,8 +5,8 @@ import { EmailProviderFactory } from '../../services/EmailProviderFactory';
 import { enqueueMailboxJobs } from '../helpers/enqueueMailboxJobs';
 import { SyncSessionService } from '../../services/SyncSessionService';
 import { logger } from '../../config/logger';
-import { normalizeEmailAddress } from '../../helpers/emailAddress';
 import { MailboxRegistryService } from '../../services/MailboxRegistryService';
+import { selectSourceMailboxes } from '../helpers/selectSourceMailboxes';
 import { ingestionQueue } from '../queues';
 
 export default async (job: Job<IContinuousSyncJob>) => {
@@ -60,12 +60,9 @@ export default async (job: Job<IContinuousSyncJob>) => {
 
 		// Phase 1: Collect user emails (async generator — no full buffering of job descriptors).
 		// We need the total count before creating the session so the counter is correct.
-		const userEmails: string[] = [];
 		const listedUsers: MailboxUser[] = [];
 		for await (const user of connector.listAllUsers()) {
 			if (user.primaryEmail) {
-				// Normalized here so the mailbox identity is canonical before it is queued.
-				userEmails.push(normalizeEmailAddress(user.primaryEmail));
 				listedUsers.push(user);
 			}
 		}
@@ -81,15 +78,18 @@ export default async (job: Job<IContinuousSyncJob>) => {
 			);
 		}
 
+		// Normalized inside, so the mailbox identity is canonical before it is queued.
+		const { userEmails, note, blocked } = await selectSourceMailboxes(source, listedUsers);
+
 		if (userEmails.length === 0) {
-			logger.info(
-				{ ingestionSourceId },
-				'No users found during continuous sync, marking active.'
-			);
+			logger.info({ ingestionSourceId, blocked }, 'No users to sync during continuous sync.');
 			await IngestionService.update(ingestionSourceId, {
-				status: 'active',
+				// Held back for a missing permission: 'error', which the scheduler still syncs.
+				status: blocked ? 'error' : 'active',
 				lastSyncFinishedAt: new Date(),
-				lastSyncStatusMessage: 'Continuous sync complete. No users found.',
+				lastSyncStatusMessage: note
+					? `Continuous sync complete. ${note}`
+					: 'Continuous sync complete. No users found.',
 			});
 			return;
 		}
@@ -98,7 +98,8 @@ export default async (job: Job<IContinuousSyncJob>) => {
 		const sessionId = await SyncSessionService.create(
 			ingestionSourceId,
 			userEmails.length,
-			false
+			false,
+			note ? [note] : []
 		);
 
 		logger.info(

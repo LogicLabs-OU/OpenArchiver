@@ -55,6 +55,9 @@ export const ingestionSources = pgTable(
 		mergedIntoId: uuid('merged_into_id').references((): AnyPgColumn => ingestionSources.id, {
 			onDelete: 'set null',
 		}),
+		/** What this source archives (IngestionSelectionRules). Null = everything. Kept out of
+		 *  `credentials`, which is encrypted, never returned to the UI and rebuilt on every edit. */
+		selectionRules: jsonb('selection_rules'),
 		createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
 		updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
 	},

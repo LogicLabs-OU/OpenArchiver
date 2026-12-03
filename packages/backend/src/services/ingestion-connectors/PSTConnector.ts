@@ -6,6 +6,7 @@ import type {
 	MailboxUser,
 } from '@open-archiver/types';
 import type { IEmailConnector, ConnectorOptions } from '../EmailProviderFactory';
+import { folderAllowed } from '../../helpers/selectionRules';
 import { PSTFile, PSTFolder, PSTMessage } from 'pst-extractor';
 import { simpleParser, ParsedMail, Attachment, AddressObject } from 'mailparser';
 import { logger } from '../../config/logger';
@@ -394,7 +395,14 @@ export class PSTConnector implements IEmailConnector {
 
 		const newPath = currentPath ? `${currentPath}/${folder.displayName}` : folder.displayName;
 
-		if (folder.contentCount > 0) {
+		// Only this folder's own messages are left out by a rule; its subfolders are judged on
+		// their own paths, so `Archive` alone can be excluded while `Archive/*` stays.
+		const folderSelected = folderAllowed(this.options.selectionRules ?? null, newPath);
+		if (!folderSelected) {
+			logger.debug({ folder: newPath }, 'Folder left out by selection rules');
+		}
+
+		if (folderSelected && folder.contentCount > 0) {
 			let email: PSTMessage | null = folder.getNextChild();
 			while (email != null) {
 				yield await this.parseMessage(email, newPath, userEmail);

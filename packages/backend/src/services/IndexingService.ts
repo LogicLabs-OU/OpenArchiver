@@ -15,7 +15,10 @@ import { streamToBuffer } from '../helpers/streamToBuffer';
 import { truncateToBytes } from '../helpers/truncateToBytes';
 import { splitEmailAddress } from '../helpers/emailAddress';
 import { mapWithConcurrency } from '../helpers/mapWithConcurrency';
-import { simpleParser, type Attachment as ParsedAttachment } from 'mailparser';
+import {
+	parseEmailForIndexing,
+	type ParsedEmailAttachment,
+} from '../helpers/parseEmailForIndexing';
 import { logger } from '../config/logger';
 import { config } from '../config';
 import { MeiliSearchApiError } from 'meilisearch';
@@ -60,13 +63,24 @@ function sanitizeText(text: string): string {
  * has one. A 4xx means retrying the identical payload will fail identically (413 for an oversized
  * chunk, 400 for a malformed document), so it is the document's fault and counts. A 5xx is the
  * engine's, and does not.
+ *
+ * 408 and 429 are the exceptions among the 4xx: the request was cut short or throttled, which says
+ * nothing about the payload, and the same documents go through on a retry. Counted as a rejection,
+ * one 408 sent a healthy chunk into per-document isolation, which on a large index ran for days
+ * (#516).
  */
 function isDocumentRejection(error: unknown): boolean {
 	if (!(error instanceof MeiliSearchApiError)) {
 		return false;
 	}
 	const status = error.response?.status;
-	return typeof status === 'number' && status >= 400 && status < 500;
+	return (
+		typeof status === 'number' &&
+		status >= 400 &&
+		status < 500 &&
+		status !== 408 &&
+		status !== 429
+	);
 }
 
 export class IndexingService {
@@ -375,59 +389,51 @@ export class IndexingService {
 	 * - A per-document task that returns `failed` is a real poison → bump its index_attempts, and do
 	 *   NOT throw, so its healthy chunk-mates still commit.
 	 * - A thrown error is infrastructure trouble → it propagates to flushDocuments, which decides
-	 *   whether it counts. The bookkeeping below runs in a `finally` so a throw half-way through the
-	 *   loop still commits the documents already confirmed; without that, a Meilisearch restart
-	 *   mid-isolation discarded every success that preceded it and the whole chunk was rebuilt.
+	 *   whether it counts.
+	 *
+	 * Each document is recorded as soon as its own task is known. On a large index one such task
+	 * takes minutes, so a chunk can be here for hours; recorded only at the end, a process kill
+	 * part-way through lost every document already confirmed, and nothing showed progress (#516).
 	 *
 	 * @returns how many documents Meilisearch accepted.
 	 */
 	private async indexDocumentsIndividually(documents: EmailDocument[]): Promise<number> {
-		const succeeded: string[] = [];
-		const failed: string[] = [];
+		let succeeded = 0;
 
-		try {
-			for (const doc of documents) {
-				try {
-					const enqueued = await this.searchService.addDocuments('emails', [doc], 'id');
-					const task = await this.searchService.waitForTask(enqueued.taskUid);
-					if (task.status === 'succeeded') {
-						succeeded.push(doc.id);
-					} else {
-						failed.push(doc.id);
-						logger.error(
-							{ emailId: doc.id, taskUid: enqueued.taskUid, error: task.error ?? {} },
-							'Document rejected by Meilisearch; bumping index_attempts (poison)'
-						);
-					}
-				} catch (error) {
-					if (!isDocumentRejection(error)) {
-						throw error;
-					}
-					// Refused on its own, deterministically — an oversized document comes back as a
-					// 413 from the HTTP layer rather than as a failed task, so it never reaches the
-					// branch above. Counting it here is what lets the reconcile scan eventually pass
-					// over it; letting it propagate would leave it at zero attempts forever, which is
-					// the exact loop this whole mechanism exists to break.
-					failed.push(doc.id);
-					logger.error(
-						{
-							emailId: doc.id,
-							error: error instanceof Error ? error.message : String(error),
-						},
-						'Document refused by Meilisearch; bumping index_attempts (poison)'
-					);
+		for (const doc of documents) {
+			try {
+				const enqueued = await this.searchService.addDocuments('emails', [doc], 'id');
+				const task = await this.searchService.waitForTask(enqueued.taskUid);
+				if (task.status === 'succeeded') {
+					await this.markIndexed([doc.id]);
+					succeeded++;
+					continue;
 				}
+				logger.error(
+					{ emailId: doc.id, taskUid: enqueued.taskUid, error: task.error ?? {} },
+					'Document rejected by Meilisearch; bumping index_attempts (poison)'
+				);
+			} catch (error) {
+				if (!isDocumentRejection(error)) {
+					throw error;
+				}
+				// Refused on its own, deterministically — an oversized document comes back as a
+				// 413 from the HTTP layer rather than as a failed task, so it never reaches the
+				// branch above. Counting it here is what lets the reconcile scan eventually pass
+				// over it; letting it propagate would leave it at zero attempts forever, which is
+				// the exact loop this whole mechanism exists to break.
+				logger.error(
+					{
+						emailId: doc.id,
+						error: error instanceof Error ? error.message : String(error),
+					},
+					'Document refused by Meilisearch; bumping index_attempts (poison)'
+				);
 			}
-		} finally {
-			if (succeeded.length > 0) {
-				await this.markIndexed(succeeded);
-			}
-			if (failed.length > 0) {
-				await this.incrementIndexAttempts(failed);
-			}
+			await this.incrementIndexAttempts([doc.id]);
 		}
 
-		return succeeded.length;
+		return succeeded;
 	}
 
 	private async indexEmailById(emailId: string): Promise<EmailDocument | null> {
@@ -477,7 +483,16 @@ export class IndexingService {
 	): Promise<EmailDocument> {
 		const emailBodyStream = await this.storageService.get(email.storagePath);
 		const emailBodyBuffer = await streamToBuffer(emailBodyStream);
-		const parsedEmail = await simpleParser(emailBodyBuffer);
+		// Names the email before the parse, so with LOG_LEVEL=debug a build that never finishes
+		// can be traced to its message.
+		logger.debug(
+			{ emailId: email.id, storagePath: email.storagePath },
+			'Building search document'
+		);
+		const parsedEmail = await parseEmailForIndexing(
+			emailBodyBuffer,
+			!!email.hasAttachments && attachments.length === 0
+		);
 		// Capped here rather than only at normalization so the oversized string is released now,
 		// instead of being retained for as long as the chunk is in flight.
 		const emailBodyText = truncateToBytes(
@@ -493,9 +508,10 @@ export class IndexingService {
 		// extract attachment text directly from the parsed EML body.
 		let attachmentContents: { filename: string; content: string }[];
 		if (attachments.length > 0) {
-			attachmentContents = await this.extractAttachmentContents(attachments);
+			attachmentContents = await this.extractAttachmentContents(email.id, attachments);
 		} else if (email.hasAttachments && parsedEmail.attachments.length > 0) {
 			attachmentContents = await this.extractInlineAttachmentContents(
+				email.id,
 				parsedEmail.attachments
 			);
 		} else {
@@ -528,18 +544,31 @@ export class IndexingService {
 	 * attachments directly from the in-memory parsed email.
 	 */
 	private async extractInlineAttachmentContents(
-		parsedAttachments: ParsedAttachment[]
+		emailId: string,
+		parsedAttachments: ParsedEmailAttachment[]
 	): Promise<{ filename: string; content: string }[]> {
 		const results = await mapWithConcurrency(
 			parsedAttachments,
 			IndexingService.ATTACHMENT_READ_CONCURRENCY,
-			async (attachment) => ({
-				filename: attachment.filename || 'untitled',
-				content: truncateToBytes(
-					await extractText(attachment.content, attachment.contentType || ''),
-					config.indexing.maxTextBytes
-				),
-			})
+			async (attachment) => {
+				logger.debug(
+					{ emailId, filename: attachment.filename, mimeType: attachment.contentType },
+					'Extracting attachment text'
+				);
+				// The bytes come back from the parse thread as a plain Uint8Array.
+				const content = Buffer.from(
+					attachment.content.buffer,
+					attachment.content.byteOffset,
+					attachment.content.byteLength
+				);
+				return {
+					filename: attachment.filename || 'untitled',
+					content: truncateToBytes(
+						await extractText(content, attachment.contentType || ''),
+						config.indexing.maxTextBytes
+					),
+				};
+			}
 		);
 
 		const extracted: { filename: string; content: string }[] = [];
@@ -573,12 +602,17 @@ export class IndexingService {
 	private static readonly ATTACHMENT_READ_CONCURRENCY = 3;
 
 	private async extractAttachmentContents(
+		emailId: string,
 		attachments: Attachment[]
 	): Promise<{ filename: string; content: string }[]> {
 		const results = await mapWithConcurrency(
 			attachments,
 			IndexingService.ATTACHMENT_READ_CONCURRENCY,
 			async (attachment) => {
+				logger.debug(
+					{ emailId, filename: attachment.filename, mimeType: attachment.mimeType },
+					'Extracting attachment text'
+				);
 				const fileStream = await this.storageService.get(attachment.storagePath);
 				const fileBuffer = await streamToBuffer(fileStream);
 				const textContent = await extractText(fileBuffer, attachment.mimeType || '');

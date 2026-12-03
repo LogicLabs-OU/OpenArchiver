@@ -6,6 +6,7 @@ import type {
 	MailboxUser,
 } from '@open-archiver/types';
 import type { IEmailConnector, ConnectorOptions } from '../EmailProviderFactory';
+import { folderAllowed } from '../../helpers/selectionRules';
 import { simpleParser, ParsedMail, Attachment, AddressObject } from 'mailparser';
 import { logger } from '../../config/logger';
 import { getThreadId } from './helpers/utils';
@@ -175,9 +176,13 @@ export class EMLConnector implements IEmailConnector {
 			}
 
 			if (fileName.endsWith('.eml')) {
+				const relativePath = dirname(fileName) === '.' ? '' : dirname(fileName);
+				// The folder is the entry's directory, known before the entry is read.
+				if (!folderAllowed(this.options.selectionRules ?? null, relativePath)) {
+					continue;
+				}
 				try {
 					const readStream = await openReadStream();
-					const relativePath = dirname(fileName) === '.' ? '' : dirname(fileName);
 					const emailObject = await this.parseMessage(readStream, relativePath);
 					yield emailObject;
 				} catch (error) {
