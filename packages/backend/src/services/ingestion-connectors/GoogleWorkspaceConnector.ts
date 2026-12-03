@@ -8,6 +8,7 @@ import type {
 	MailboxUser,
 } from '@open-archiver/types';
 import type { IEmailConnector, ConnectorOptions } from '../EmailProviderFactory';
+import { labelsAllowed } from '../../helpers/selectionRules';
 import { findByEmailKey } from '../../helpers/emailAddress';
 import { logger } from '../../config/logger';
 import { simpleParser, ParsedMail, Attachment, AddressObject, Headers } from 'mailparser';
@@ -349,7 +350,7 @@ export class GoogleWorkspaceConnector implements IEmailConnector {
 		gmail: gmail_v1.Gmail,
 		userEmail: string,
 		messageId: string
-	): Promise<EmailObject | null> {
+	): Promise<EmailObject | null | 'excluded'> {
 		const metadataResponse = await withRetry(
 			() =>
 				gmail.users.messages.get({
@@ -367,6 +368,16 @@ export class GoogleWorkspaceConnector implements IEmailConnector {
 			userEmail,
 			metadataResponse.data.labelIds || []
 		);
+
+		// Gmail has labels where other providers have folders, so the source's folder and tag
+		// rules are judged on the label names, before the body is downloaded.
+		if (!labelsAllowed(this.options.selectionRules ?? null, labels.tags)) {
+			logger.debug(
+				{ userEmail, messageId, labels: labels.tags },
+				'Message left out by selection rules'
+			);
+			return 'excluded';
+		}
 
 		const msgResponse = await withRetry(
 			() =>
@@ -417,7 +428,7 @@ export class GoogleWorkspaceConnector implements IEmailConnector {
 		// The tally is only ever touched outside the try. `record` throws once the failures stop
 		// looking isolated, and inside the try that throw would be caught here and recorded a
 		// second time as though it were another bad message.
-		let email: EmailObject | null;
+		let email: EmailObject | null | 'excluded';
 		try {
 			email = await this.fetchMessage(gmail, userEmail, messageId);
 		} catch (error: any) {
@@ -431,6 +442,12 @@ export class GoogleWorkspaceConnector implements IEmailConnector {
 				'Giving up on message after retries, skipping it and continuing with the mailbox.'
 			);
 			this.failures.record(messageId, error);
+			return null;
+		}
+
+		// Left out by the source's selection rules: an answer, not a failure.
+		if (email === 'excluded') {
+			this.failures.succeeded();
 			return null;
 		}
 

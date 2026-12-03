@@ -6,8 +6,8 @@ import { enqueueMailboxJobs } from '../helpers/enqueueMailboxJobs';
 import { SyncSessionService } from '../../services/SyncSessionService';
 import { logger } from '../../config/logger';
 import { describeError } from '../../helpers/describeError';
-import { normalizeEmailAddress } from '../../helpers/emailAddress';
 import { MailboxRegistryService } from '../../services/MailboxRegistryService';
+import { selectSourceMailboxes } from '../helpers/selectSourceMailboxes';
 
 export default async (job: Job<IInitialImportJob>) => {
 	const { ingestionSourceId } = job.data;
@@ -32,12 +32,9 @@ export default async (job: Job<IInitialImportJob>) => {
 		// of FlowChildJob objects). Email strings are tiny (~30 bytes each) compared to the
 		// old FlowChildJob descriptors (~500 bytes each), and we need the count before we can
 		// create the session.
-		const userEmails: string[] = [];
 		const listedUsers: MailboxUser[] = [];
 		for await (const user of connector.listAllUsers()) {
 			if (user.primaryEmail) {
-				// Normalized here so the mailbox identity is canonical before it is queued.
-				userEmails.push(normalizeEmailAddress(user.primaryEmail));
 				listedUsers.push(user);
 			}
 		}
@@ -54,15 +51,25 @@ export default async (job: Job<IInitialImportJob>) => {
 			);
 		}
 
+		// Normalized inside, so the mailbox identity is canonical before it is queued.
+		const { userEmails, note, blocked } = await selectSourceMailboxes(source, listedUsers);
+
 		if (userEmails.length === 0) {
 			const fileBasedIngestions = IngestionService.returnFileBasedIngestions();
-			const finalStatus: IngestionStatus = fileBasedIngestions.includes(source.provider)
-				? 'imported'
-				: 'active';
+			// Held back for a missing permission: 'error', so the source stands out in the list.
+			// The scheduler keeps syncing 'error' sources, so archiving starts by itself once the
+			// permission is granted.
+			const finalStatus: IngestionStatus = blocked
+				? 'error'
+				: fileBasedIngestions.includes(source.provider)
+					? 'imported'
+					: 'active';
 			await IngestionService.update(ingestionSourceId, {
 				status: finalStatus,
 				lastSyncFinishedAt: new Date(),
-				lastSyncStatusMessage: 'Initial import complete. No users found.',
+				lastSyncStatusMessage: note
+					? `Initial import complete. ${note}`
+					: 'Initial import complete. No users found.',
 			});
 			logger.info({ ingestionSourceId }, 'No users found, initial import complete');
 			return;
@@ -73,7 +80,8 @@ export default async (job: Job<IInitialImportJob>) => {
 		const sessionId = await SyncSessionService.create(
 			ingestionSourceId,
 			userEmails.length,
-			true
+			true,
+			note ? [note] : []
 		);
 
 		logger.info(

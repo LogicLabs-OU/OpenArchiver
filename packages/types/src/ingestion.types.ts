@@ -12,6 +12,12 @@ export type SyncState = {
 	imap?: {
 		[mailboxPath: string]: {
 			maxUid: number;
+			/**
+			 * The folder's UIDVALIDITY when `maxUid` was recorded, as a string because the value is a
+			 * bigint. A different value means the server numbered the folder anew and `maxUid` no
+			 * longer applies. Absent in state written before #525.
+			 */
+			uidValidity?: string;
 		};
 	};
 	/** One JMAP state string per mailbox: Email/changes picks up from it on the next cycle. */
@@ -244,6 +250,48 @@ export interface IngestionSource {
 	/** The ID of the root ingestion source this child is merged into.
 	 *  Null or undefined when this source is a standalone root. */
 	mergedIntoId?: string | null;
+	/** What this source archives: mailboxes, folders and tags to keep or leave out. Null = all. */
+	selectionRules?: IngestionSelectionRules | null;
+}
+
+/**
+ * A fact that, when it is known to be true for a mailbox, leaves it out of archiving. Only facts
+ * the provider or an administrator states outright are used; nothing is inferred, and an unknown
+ * fact never leaves a mailbox out.
+ *
+ * - `disabled`: Google: the user is suspended or archived. Microsoft: the account is disabled
+ *   and Exchange (or an administrator) says the mailbox belongs to a person. Shared, room and
+ *   equipment mailboxes are disabled accounts by design, so they never match this condition.
+ * - `shared`, `room`, `equipment`: the type Exchange reports for the mailbox, or an
+ *   administrator's declaration on the Seats page when Exchange reports none.
+ */
+export type MailboxSkipCondition = 'disabled' | 'shared' | 'room' | 'equipment';
+
+/**
+ * Per-source rules for what is archived. Every pattern is case-insensitive and is one of:
+ * plain text (exact match), a wildcard (`*` any run of characters including `/`, `?` one
+ * character), or a regular expression written between slashes (`/^noreply/`).
+ *
+ * Exclude wins over include, a skip condition wins over include, and an empty or absent
+ * include list means everything. Rules decide what is archived from now on; mail already in
+ * the archive is never removed by them.
+ */
+export interface IngestionSelectionRules {
+	mailboxes?: {
+		/** Matched against the primary address and every alias. */
+		include?: string[];
+		exclude?: string[];
+		skipIf?: MailboxSkipCondition[];
+	};
+	folders?: {
+		/** Matched against the full folder path, e.g. `Inbox/Projects`. Gmail: every label name. */
+		include?: string[];
+		exclude?: string[];
+	};
+	tags?: {
+		/** A message carrying any matching tag is left out. */
+		exclude?: string[];
+	};
 }
 
 /**
@@ -261,6 +309,7 @@ export interface CreateIngestionSourceDto {
 	preserveOriginalFile?: boolean;
 	/** Merge this new source into an existing root source's group. */
 	mergedIntoId?: string;
+	selectionRules?: IngestionSelectionRules | null;
 }
 
 export interface UpdateIngestionSourceDto {
@@ -274,6 +323,8 @@ export interface UpdateIngestionSourceDto {
 	syncState?: SyncState;
 	/** Set or clear the merge parent. Use null to unmerge. */
 	mergedIntoId?: string | null;
+	/** Replace the selection rules. Use null to remove them. */
+	selectionRules?: IngestionSelectionRules | null;
 }
 
 /**

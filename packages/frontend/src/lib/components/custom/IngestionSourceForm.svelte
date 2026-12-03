@@ -1,5 +1,10 @@
 <script lang="ts">
-	import type { SafeIngestionSource, CreateIngestionSourceDto } from '@open-archiver/types';
+	import type {
+		SafeIngestionSource,
+		CreateIngestionSourceDto,
+		IngestionSelectionRules,
+		MailboxSkipCondition,
+	} from '@open-archiver/types';
 	import { Button } from '$lib/components/ui/button';
 	import * as Dialog from '$lib/components/ui/dialog';
 	import { Checkbox } from '$lib/components/ui/checkbox';
@@ -115,10 +120,14 @@
 	 * The realm in the endpoint path is deliberate, not cosmetic. /common lets Microsoft
 	 * resolve an address that exists as both a personal account and a directory account to
 	 * the directory one, which owns no mailbox at all. Each preset pins one realm.
+	 *
+	 * The work or school preset can name a tenant instead of /organizations. A single-tenant
+	 * app registration needs that for the device code flow: /organizations carries no tenant,
+	 * and Microsoft refuses the request with AADSTS50059 (#503).
 	 */
 	const MICROSOFT_GRAPH_SCOPES =
 		'https://graph.microsoft.com/Mail.Read https://graph.microsoft.com/User.Read offline_access openid profile';
-	const microsoftPreset = (realm: 'consumers' | 'organizations') => ({
+	const microsoftPreset = (realm: string) => ({
 		transport: 'graph',
 		authorizationEndpoint: `https://login.microsoftonline.com/${realm}/oauth2/v2.0/authorize`,
 		tokenEndpoint: `https://login.microsoftonline.com/${realm}/oauth2/v2.0/token`,
@@ -145,10 +154,42 @@
 
 	const applyOauthPreset = (preset: string) => {
 		formData.providerConfig.preset = preset;
+		// The tenant belongs to the work or school preset only; another preset starts clean.
+		if (preset !== 'microsoft_work') {
+			oauthTenant = '';
+		}
 		const values = OAUTH_PRESETS[preset];
 		if (values) {
 			Object.assign(formData.providerConfig, values);
 		}
+		// Picking the work or school preset again must keep the tenant already typed.
+		if (preset === 'microsoft_work') {
+			handleOauthTenantInput();
+		}
+	};
+
+	/**
+	 * Directory (tenant) ID for the work or school preset. Not stored on its own: it only
+	 * goes into the endpoints, which are stored per source. Empty means /organizations.
+	 */
+	let oauthTenant = $state('');
+
+	/** A tenant GUID or a domain such as contoso.onmicrosoft.com. Nothing else may enter the URL path. */
+	const TENANT_PATTERN = /^[A-Za-z0-9][A-Za-z0-9.-]*$/;
+	const oauthTenantValid = $derived(
+		formData.provider !== 'oauth_mailbox' ||
+			formData.providerConfig.preset !== 'microsoft_work' ||
+			oauthTenant.trim() === '' ||
+			TENANT_PATTERN.test(oauthTenant.trim())
+	);
+
+	/** Re-applies the work or school endpoints with the tenant typed. A handler, not an $effect (see below). */
+	const handleOauthTenantInput = () => {
+		const tenant = oauthTenant.trim();
+		if (tenant !== '' && !TENANT_PATTERN.test(tenant)) {
+			return;
+		}
+		Object.assign(formData.providerConfig, microsoftPreset(tenant || 'organizations'));
 	};
 
 	/**
@@ -232,6 +273,96 @@
 	let showAdvanced = $state(false);
 	let mergeEnabled = $state(false);
 
+	// Selection rules, edited as one pattern per line and sent as lists. Seeded from the stored
+	// rules on edit: unlike the credentials, they are returned with the source.
+	const storedRules = source?.selectionRules ?? null;
+	const toText = (list?: string[]) => (list ?? []).join('\n');
+	const toList = (text: string) =>
+		text
+			.split('\n')
+			.map((line) => line.trim())
+			.filter((line) => line.length > 0);
+	let ruleText = $state({
+		mailboxInclude: toText(storedRules?.mailboxes?.include),
+		mailboxExclude: toText(storedRules?.mailboxes?.exclude),
+		folderInclude: toText(storedRules?.folders?.include),
+		folderExclude: toText(storedRules?.folders?.exclude),
+		tagExclude: toText(storedRules?.tags?.exclude),
+	});
+	let skipIf = $state<MailboxSkipCondition[]>([...(storedRules?.mailboxes?.skipIf ?? [])]);
+	const toggleSkip = (condition: MailboxSkipCondition, checked: boolean) => {
+		skipIf = checked
+			? [...new Set([...skipIf, condition])]
+			: skipIf.filter((entry) => entry !== condition);
+	};
+	const hasMailboxDirectory = $derived(
+		formData.provider === 'google_workspace' || formData.provider === 'microsoft_365'
+	);
+	const hasTags = $derived(
+		formData.provider === 'google_workspace' || formData.provider === 'jmap'
+	);
+	// Folder paths come from the IMAP server itself, which may separate names with a dot.
+	const fetchesOverImap = $derived(
+		formData.provider === 'generic_imap' ||
+			(formData.provider === 'oauth_mailbox' && formData.providerConfig.transport !== 'graph')
+	);
+	const folderHint = (kind: 'include' | 'exclude') => {
+		if (formData.provider === 'google_workspace') {
+			return `${$t(`app.components.ingestion_source_form.selection_folders_gmail_${kind}_hint`)}<br><br>${$t('app.components.ingestion_source_form.selection_gmail_labels_timing')}`;
+		}
+		const hint = $t(`app.components.ingestion_source_form.selection_folders_${kind}_hint`);
+		return fetchesOverImap
+			? `${hint}<br><br>${$t('app.components.ingestion_source_form.selection_folders_imap_note')}`
+			: hint;
+	};
+
+	/** Ends a selection-rule tooltip with a link to the section of the guide that explains it. */
+	const withDocsLink = (text: string) =>
+		`${text}<br><br><a class="underline underline-offset-2" target="_blank" rel="noopener noreferrer" href="https://docs.openarchiver.com/user-guides/email-providers/#selection-rules">${$t('app.components.ingestion_source_form.selection_rules_docs_link')}</a>`;
+	// Only the conditions the provider can answer reliably. Google reports no mailbox types, and
+	// the Seats page only lets an administrator mark a mailbox as shared, so room and equipment
+	// could never match there.
+	const isMicrosoft = $derived(formData.provider === 'microsoft_365');
+	const skipOptions = $derived(
+		(isMicrosoft
+			? (['disabled', 'shared', 'room', 'equipment'] as MailboxSkipCondition[])
+			: (['disabled', 'shared'] as MailboxSkipCondition[])
+		).map((value) => ({
+			value,
+			label: $t(
+				value === 'disabled'
+					? `app.components.ingestion_source_form.selection_skip_disabled_${isMicrosoft ? 'microsoft' : 'google'}`
+					: `app.components.ingestion_source_form.selection_skip_${value}`
+			),
+		}))
+	);
+
+	/** The rules as the API takes them; null when nothing is set, which clears stored rules. */
+	const buildSelectionRules = (): IngestionSelectionRules | null => {
+		const rules: IngestionSelectionRules = {};
+		if (hasMailboxDirectory) {
+			const include = toList(ruleText.mailboxInclude);
+			const exclude = toList(ruleText.mailboxExclude);
+			// Only conditions this provider offers, so a box that is no longer shown cannot stay set.
+			const offered = skipIf.filter((value) => skipOptions.some((o) => o.value === value));
+			if (include.length || exclude.length || offered.length) {
+				rules.mailboxes = { include, exclude, skipIf: offered };
+			}
+		}
+		const folderInclude = toList(ruleText.folderInclude);
+		const folderExclude = toList(ruleText.folderExclude);
+		if (folderInclude.length || folderExclude.length) {
+			rules.folders = { include: folderInclude, exclude: folderExclude };
+		}
+		if (hasTags) {
+			const tagExclude = toList(ruleText.tagExclude);
+			if (tagExclude.length) {
+				rules.tags = { exclude: tagExclude };
+			}
+		}
+		return Object.keys(rules).length ? rules : null;
+	};
+
 	// Upload state for the file-based providers (PST/EML/Mbox). Only one provider block
 	// is rendered at a time, so a single shared set of state is sufficient.
 	type UploadState = 'idle' | 'uploading' | 'success' | 'error';
@@ -302,11 +433,13 @@
 			// all — the form's copy is blank, and blanks are not an instruction to erase.
 			// The backend merge is the safety net; omitting the object entirely is the
 			// guarantee.
+			// Always sent, null included: an edit that empties every rule must clear them.
+			const selectionRules = buildSelectionRules();
 			if (source && !showConnectionFields) {
 				const { providerConfig, ...withoutConfig } = formData;
-				await onSubmit(withoutConfig as CreateIngestionSourceDto);
+				await onSubmit({ ...withoutConfig, selectionRules } as CreateIngestionSourceDto);
 			} else {
-				await onSubmit(formData);
+				await onSubmit({ ...formData, selectionRules });
 			}
 		} finally {
 			isSubmitting = false;
@@ -483,6 +616,29 @@
 				<Input {id} type="file" {accept} onchange={handleFileChange} />
 			{/if}
 		</div>
+	</div>
+{/snippet}
+
+<!-- One selection-rule list: label with its tooltip, then a textarea taking one pattern per line. -->
+{#snippet ruleField(id: string, labelKey: string, tooltip: string, key: keyof typeof ruleText)}
+	<div class="grid grid-cols-4 items-start gap-4">
+		<div class="flex items-center gap-1 pt-2 text-left">
+			<Label for={id}>{$t(`app.components.ingestion_source_form.${labelKey}`)}</Label>
+			<span
+				use:tippy={{
+					allowHTML: true,
+					content: withDocsLink(
+						`${$t('app.components.ingestion_source_form.selection_rules_one_per_line')}<br><br>${tooltip}`
+					),
+					interactive: true,
+					delay: 500,
+				}}
+				class="text-muted-foreground cursor-help"
+			>
+				<Info class="h-4 w-4" />
+			</span>
+		</div>
+		<Textarea {id} rows={2} class="col-span-3 font-mono text-xs" bind:value={ruleText[key]} />
 	</div>
 {/snippet}
 
@@ -746,6 +902,26 @@
 				</p>
 			</div>
 		</div>
+		{#if formData.providerConfig.preset === 'microsoft_work'}
+			<div class="grid grid-cols-4 items-start gap-4">
+				<Label for="oauthTenant" class="pt-2 text-left"
+					>{$t('app.components.ingestion_source_form.tenant_id')}</Label
+				>
+				<div class="col-span-3">
+					<Input
+						id="oauthTenant"
+						bind:value={oauthTenant}
+						oninput={handleOauthTenantInput}
+						placeholder="organizations"
+					/>
+					<p class="text-muted-foreground mt-1 text-xs">
+						{oauthTenantValid
+							? $t('app.components.ingestion_source_form.oauth_tenant_hint')
+							: $t('app.components.ingestion_source_form.oauth_tenant_invalid')}
+					</p>
+				</div>
+			</div>
+		{/if}
 		<div class="grid grid-cols-4 items-start gap-4">
 			<Label class="pt-2 text-left"
 				>{$t('app.components.ingestion_source_form.oauth_flow')}</Label
@@ -1120,12 +1296,124 @@
 						</div>
 					{/if}
 				{/if}
+
+				<!-- Selection rules: what this source archives. -->
+				{#if formData.provider !== 'smtp_journaling'}
+					<div class="flex items-center gap-1 border-t pt-3 text-left">
+						<span class="text-sm font-medium">
+							{$t('app.components.ingestion_source_form.selection_rules')}
+						</span>
+						<span
+							use:tippy={{
+								allowHTML: true,
+								content: withDocsLink(
+									$t('app.components.ingestion_source_form.selection_rules_hint')
+								),
+								interactive: true,
+								delay: 500,
+							}}
+							class="text-muted-foreground cursor-help"
+						>
+							<Info class="h-4 w-4" />
+						</span>
+					</div>
+
+					{#if hasMailboxDirectory}
+						{@render ruleField(
+							'selectionMailboxInclude',
+							'selection_mailboxes_include',
+							$t(
+								'app.components.ingestion_source_form.selection_mailboxes_include_hint'
+							),
+							'mailboxInclude'
+						)}
+						{@render ruleField(
+							'selectionMailboxExclude',
+							'selection_mailboxes_exclude',
+							$t(
+								'app.components.ingestion_source_form.selection_mailboxes_exclude_hint'
+							),
+							'mailboxExclude'
+						)}
+						<div class="grid grid-cols-4 items-start gap-4">
+							<div class="flex items-center gap-1 text-left">
+								<Label
+									>{$t(
+										'app.components.ingestion_source_form.selection_skip_if'
+									)}</Label
+								>
+								<span
+									use:tippy={{
+										allowHTML: true,
+										content: withDocsLink(
+											$t(
+												`app.components.ingestion_source_form.selection_skip_hint_${isMicrosoft ? 'microsoft' : 'google'}`
+											)
+										),
+										interactive: true,
+										delay: 500,
+									}}
+									class="text-muted-foreground cursor-help"
+								>
+									<Info class="h-4 w-4" />
+								</span>
+							</div>
+							<div class="col-span-3 flex flex-wrap gap-x-4 gap-y-2">
+								{#each skipOptions as option (option.value)}
+									<div class="flex items-center gap-2">
+										<Checkbox
+											id={`selectionSkip-${option.value}`}
+											checked={skipIf.includes(option.value)}
+											onCheckedChange={(checked) =>
+												toggleSkip(option.value, checked === true)}
+										/>
+										<Label
+											for={`selectionSkip-${option.value}`}
+											class="font-normal"
+										>
+											{option.label}
+										</Label>
+									</div>
+								{/each}
+							</div>
+						</div>
+					{/if}
+
+					{@render ruleField(
+						'selectionFolderInclude',
+						'selection_folders_include',
+						folderHint('include'),
+						'folderInclude'
+					)}
+					{@render ruleField(
+						'selectionFolderExclude',
+						'selection_folders_exclude',
+						folderHint('exclude'),
+						'folderExclude'
+					)}
+
+					{#if hasTags}
+						{@render ruleField(
+							'selectionTagExclude',
+							'selection_tags_exclude',
+							formData.provider === 'google_workspace'
+								? `${$t('app.components.ingestion_source_form.selection_tags_hint_gmail')}<br><br>${$t('app.components.ingestion_source_form.selection_gmail_labels_timing')}`
+								: $t(
+										'app.components.ingestion_source_form.selection_tags_hint_jmap'
+									),
+							'tagExclude'
+						)}
+					{/if}
+				{/if}
 			</div>
 		{/if}
 	</div>
 
 	<Dialog.Footer>
-		<Button type="submit" disabled={isSubmitting || uploadState === 'uploading'}>
+		<Button
+			type="submit"
+			disabled={isSubmitting || uploadState === 'uploading' || !oauthTenantValid}
+		>
 			{#if isSubmitting}
 				{$t('app.components.common.submitting')}
 			{:else}

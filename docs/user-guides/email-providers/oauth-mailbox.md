@@ -37,7 +37,7 @@ This walks through archiving a personal Outlook.com mailbox end to end. You need
 2. Give it any name, e.g. `Open Archiver`.
 3. Under **Supported account types**, choose the narrowest option that covers your mailbox:
     - **Personal Microsoft accounts only** for Outlook.com, Hotmail and Live.com. Recommended — it matches the preset's sign-in realm exactly and removes a whole class of failure described below.
-    - **Accounts in this organizational directory only** for a mailbox inside your Microsoft 365 organization.
+    - **Accounts in this organizational directory only** for a mailbox inside your Microsoft 365 organization. Also note the **Directory (tenant) ID** on the overview page. You need it in step 5.
     - **Accounts in any organizational directory and personal Microsoft accounts** only if one registration must serve both. Read [Choosing the right preset](#choosing-the-right-preset) before picking this.
 4. Leave the redirect URI empty for now and click **Register**.
 5. On the overview page, note the **Application (client) ID** — you will paste it into Open Archiver.
@@ -106,6 +106,7 @@ Turning it on does not make Microsoft's IMAP service reliable for personal accou
 
 1. Go to **Ingestions → Create ingestion source**.
 2. Choose the provider **OAuth Mailbox**, then pick the preset that matches the mailbox — **Outlook.com / Microsoft personal** is selected by default and fills in every endpoint for you. The form shows which transport that preset uses.
+    - With **Microsoft work or school**, enter the **Directory (tenant) ID** if your app registration allows accounts in this organizational directory only. Without it, the device code method fails with `AADSTS50059`. Leave the field empty if the registration allows accounts in any organizational directory.
 3. Pick your authorization method.
 4. Enter the **mailbox address** and the **Application (client) ID** from step 1. The client secret field appears only for the browser method, and only then if your registration needs one.
 5. Submit.
@@ -140,6 +141,8 @@ The two Microsoft presets read the same mailbox the same way. They differ in the
 | -------------------------------- | --------------------------------------------- | ------------------------------------------- |
 | Outlook.com / Microsoft personal | `login.microsoftonline.com/consumers/...`     | Outlook.com, Hotmail, Live.com              |
 | Microsoft work or school         | `login.microsoftonline.com/organizations/...` | One mailbox in a Microsoft 365 organization |
+
+When you enter a tenant ID for the work or school preset, the endpoints use it in place of `organizations`, for example `login.microsoftonline.com/{tenant-id}/...`. A single-tenant app registration needs this.
 
 Neither uses `/common`. An address can exist twice — once as a personal Microsoft account and once as an account in some directory — and `/common` lets Microsoft resolve it to the directory one, which usually owns no mailbox at all. Pinning the realm removes the ambiguity.
 
@@ -184,6 +187,7 @@ Create the OAuth client in the [Google Cloud Console](https://console.cloud.goog
 | -------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `AADSTS50011` after signing in                                       | The redirect URI registered in Azure does not exactly match `{APP_URL}/api/v1/oauth/callback`. Fix the registration (scheme, host and path must all match).                                                                                                                                                                                                             |
 | `AADSTS7000218` during token exchange                                | The registration is a confidential client but no secret was sent. Browser flow: add the secret to the form, or re-register the redirect URI under Mobile and desktop applications. Device flow: set **Allow public client flows** to **Yes** (step 2) — that method sends no secret by design.                                                                          |
+| `AADSTS50059` when the device code is requested                      | The app registration is single tenant, and the request did not name the tenant. Edit the source, turn on **Update connection settings**, enter the **Directory (tenant) ID** under the work or school preset, save, and authorize again.                                                                                                                                |
 | `AADSTS700016`                                                       | The Application (client) ID is wrong, or the app registration does not allow the account type you signed in with.                                                                                                                                                                                                                                                       |
 | Sign-in works but the sync errors with `403` or a permission failure | The mail scope was not granted. Sign in again with **Re-authorize** and accept the mail permission on the consent screen. In an organization, confirm delegated **Mail.Read** is on the registration and that an admin consented.                                                                                                                                       |
 | `User is authenticated but not connected`                            | Only reachable on an IMAP source. Microsoft's IMAP service accepted the token and then declined to open the mailbox — intermittent on personal accounts and outside anyone's control, see [Why Microsoft mailboxes use Graph](#why-microsoft-mailboxes-use-graph). Syncing retries on its own. If it persists, move the source to a Microsoft preset, which uses Graph. |
