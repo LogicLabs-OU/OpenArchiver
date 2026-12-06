@@ -1,9 +1,11 @@
 import { parentPort } from 'worker_threads';
 import { simpleParser } from 'mailparser';
+import { ensureLegacyCharset } from './emlCharset';
 
 /**
  * Worker thread entry for parseEmailForIndexing. Kept to mailparser alone, with no config, logger,
  * database or Redis import, so a thread that is terminated mid-parse leaves nothing open behind it.
+ * The one exception is the pure, dependency-free legacy-charset helper below.
  */
 
 export interface EmailParseRequest {
@@ -34,10 +36,13 @@ parentPort?.on('message', async ({ id, eml, withAttachments }: EmailParseRequest
 	try {
 		// textAsHtml is never read by the indexer, and building it runs a regex that is quadratic on
 		// a long run of spaces inside a line: 160k spaces took 28 s (#526).
-		const parsed = await simpleParser(Buffer.from(eml.buffer, eml.byteOffset, eml.byteLength), {
-			skipTextToHtml: true,
-			skipTextLinks: true,
-		});
+		const parsed = await simpleParser(
+			ensureLegacyCharset(Buffer.from(eml.buffer, eml.byteOffset, eml.byteLength)),
+			{
+				skipTextToHtml: true,
+				skipTextLinks: true,
+			}
+		);
 		response = {
 			id,
 			result: {

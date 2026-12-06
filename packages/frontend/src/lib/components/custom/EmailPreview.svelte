@@ -3,6 +3,7 @@
 	import type { Buffer } from 'buffer';
 	import { t } from '$lib/translations';
 	import { encode } from 'html-entities';
+	import { ensureLegacyCharset } from '$lib/emlCharset';
 
 	let {
 		raw,
@@ -84,7 +85,9 @@
 					} else {
 						buffer = new Uint8Array(raw as Buffer);
 					}
-					const parsed = await new PostalMime().parse(buffer);
+					// Legacy .eml files without a charset decode as UTF-8 by default,
+					// losing 8-bit characters (#523).
+					const parsed = await new PostalMime().parse(ensureLegacyCharset(buffer));
 					parsedEmail = parsed;
 				} catch (error) {
 					console.error('Failed to parse email:', error);

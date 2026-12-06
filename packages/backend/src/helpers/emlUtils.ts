@@ -2,6 +2,7 @@ import { simpleParser, type Attachment } from 'mailparser';
 import MailComposer from 'nodemailer/lib/mail-composer';
 import type Mail from 'nodemailer/lib/mailer';
 import { logger } from '../config/logger';
+import { ensureLegacyCharset } from './emlCharset';
 
 /**
  * Set of headers that are either handled natively by nodemailer's MailComposer
@@ -142,7 +143,9 @@ function addressToString(
  */
 export async function stripAttachmentsFromEml(emlBuffer: Buffer, sentAt?: Date): Promise<Buffer> {
 	try {
-		const parsed = await simpleParser(emlBuffer);
+		// Legacy .eml files without a charset decode as UTF-8 by default, so the
+		// rebuilt file would bake in replacement characters for 8-bit text (#523).
+		const parsed = await simpleParser(ensureLegacyCharset(emlBuffer));
 
 		// If there are no attachments at all, return early
 		if (!parsed.attachments || parsed.attachments.length === 0) {
