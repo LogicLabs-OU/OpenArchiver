@@ -1471,7 +1471,13 @@ export class IngestionService {
 		email.id = stripNullBytes(email.id);
 		email.subject = stripNullBytes(email.subject);
 		if (email.threadId !== undefined) {
-			email.threadId = stripNullBytes(email.threadId);
+			// Defence in depth for #473: getThreadId now returns a single message-id,
+			// but a malformed single token could still be over-long, and thread_id sits
+			// in a btree index (max 8,191 bytes). Reuse the #440 bound so no future
+			// parser bug can produce an unindexable value. boundMessageKey strips NULs
+			// too, so this replaces the stripNullBytes call. Runs in processEmail
+			// before all three inserts below.
+			email.threadId = IngestionService.boundMessageKey(email.threadId);
 		}
 		if (email.path !== undefined) {
 			email.path = stripNullBytes(email.path);
