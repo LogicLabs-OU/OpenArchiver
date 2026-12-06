@@ -31,6 +31,7 @@
 	import { formatDateStore, formatDateTimeStore } from '$lib/stores/dateFormat.store';
 	import type { LegalHold, EmailLegalHoldInfo } from '@open-archiver/types';
 	import PostalMime, { type Attachment as PostalAttachment } from 'postal-mime';
+	import { ensureLegacyCharset } from '$lib/emlCharset';
 	import { Paperclip } from 'lucide-svelte';
 
 	let { data, form }: { data: PageData; form: ActionData } = $props();
@@ -102,7 +103,9 @@
 					buffer = new Uint8Array(raw as unknown as ArrayLike<number>);
 				}
 
-				const parsed = await new PostalMime().parse(buffer);
+				// Legacy .eml files without a charset decode as UTF-8 by default,
+				// losing 8-bit characters (#523).
+				const parsed = await new PostalMime().parse(ensureLegacyCharset(buffer));
 				// Filter to non-inline attachments (those with a filename and no contentId,
 				// or with disposition=attachment)
 				embeddedAttachments = parsed.attachments.filter(
