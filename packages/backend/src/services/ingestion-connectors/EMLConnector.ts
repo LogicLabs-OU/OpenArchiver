@@ -9,6 +9,7 @@ import type { IEmailConnector, ConnectorOptions } from '../EmailProviderFactory'
 import { folderAllowed } from '../../helpers/selectionRules';
 import { simpleParser, ParsedMail, Attachment, AddressObject } from 'mailparser';
 import { logger } from '../../config/logger';
+import { ensureLegacyCharset } from '../../helpers/emlCharset';
 import { getThreadId } from './helpers/utils';
 import { sentDateOf } from './helpers/sentDate';
 import { writeEmailToTempFile } from './helpers/tempFile';
@@ -283,7 +284,9 @@ export class EMLConnector implements IEmailConnector {
 		}
 
 		const tempFilePath = await writeEmailToTempFile(emlBuffer);
-		const parsedEmail: ParsedMail = await simpleParser(emlBuffer);
+		// Legacy .eml files without a charset decode as UTF-8 by default, losing
+		// 8-bit characters (#523). The stored file itself is left untouched.
+		const parsedEmail: ParsedMail = await simpleParser(ensureLegacyCharset(emlBuffer));
 
 		// In preserve-original mode, skip extracting full attachment binary content
 		// to avoid unnecessary memory allocation — the raw EML on disk is the source of truth.
