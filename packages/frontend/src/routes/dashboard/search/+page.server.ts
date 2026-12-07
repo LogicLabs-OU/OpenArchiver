@@ -24,15 +24,25 @@ const FILTER_PARAMS = [
 
 export type SearchFilterParams = Partial<Record<(typeof FILTER_PARAMS)[number], string>>;
 
+/** Results-per-page choices offered in the UI; anything else falls back to the default. */
+const PAGE_SIZES = [10, 50, 100];
+const DEFAULT_PAGE_SIZE = 10;
+
+function parsePageSize(value: string | null): number {
+	const size = Number(value);
+	return PAGE_SIZES.includes(size) ? size : DEFAULT_PAGE_SIZE;
+}
+
 async function performSearch(
 	keywords: string,
 	page: number,
+	limit: number,
 	matchingStrategy: MatchingStrategy,
 	filterParams: SearchFilterParams,
 	event: RequestEvent
 ) {
 	const hasFilters = Object.keys(filterParams).length > 0;
-	const base = { keywords, page, matchingStrategy, filterParams };
+	const base = { keywords, page, limit, matchingStrategy, filterParams };
 
 	if (!keywords && !hasFilters) {
 		return { searchResult: null, ...base, keywords: '', page: 1 };
@@ -42,7 +52,7 @@ async function performSearch(
 		const query = new URLSearchParams();
 		if (keywords) query.set('keywords', keywords);
 		query.set('page', String(page));
-		query.set('limit', '10');
+		query.set('limit', String(limit));
 		query.set('matchingStrategy', matchingStrategy);
 		for (const [key, value] of Object.entries(filterParams)) {
 			if (value) query.set(key, value);
@@ -83,6 +93,7 @@ async function loadIngestionSources(
 export const load: PageServerLoad = async (event) => {
 	const keywords = event.url.searchParams.get('keywords') || '';
 	const page = parseInt(event.url.searchParams.get('page') || '1');
+	const limit = parsePageSize(event.url.searchParams.get('limit'));
 	const matchingStrategy = (event.url.searchParams.get('matchingStrategy') ||
 		'last') as MatchingStrategy;
 
@@ -93,7 +104,7 @@ export const load: PageServerLoad = async (event) => {
 	}
 
 	const [result, ingestionSources] = await Promise.all([
-		performSearch(keywords, page, matchingStrategy, filterParams, event),
+		performSearch(keywords, page, limit, matchingStrategy, filterParams, event),
 		loadIngestionSources(event),
 	]);
 
