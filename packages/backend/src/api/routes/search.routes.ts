@@ -116,6 +116,10 @@ export const createSearchRouter = (
 	 *         in: query
 	 *         required: false
 	 *         description: Comma-separated addresses that must appear in Bcc. Only Bcc is checked. Exact addresses only; `*` is rejected.
+	 *       - name: threadId
+	 *         in: query
+	 *         required: false
+	 *         description: Only emails in this conversation thread, given as the `threadId` of an archived email. Combine with an empty `keywords` and `sort=date_asc` to list a thread in order. Emails indexed before this field existed have no thread until reindexed.
 	 *         schema:
 	 *           type: string
 	 *       - name: sort

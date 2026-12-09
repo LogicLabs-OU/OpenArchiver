@@ -178,6 +178,9 @@ export function buildEmailSearchFilter(filters: SearchFilters): string | undefin
 	if (filters.bcc?.length) {
 		clauses.push(inClause('bcc', filters.bcc));
 	}
+	if (filters.threadId) {
+		clauses.push(inClause('threadId', [filters.threadId]));
+	}
 
 	return clauses.length > 0 ? clauses.join(' AND ') : undefined;
 }
