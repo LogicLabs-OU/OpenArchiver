@@ -46,6 +46,8 @@ export interface SearchFilters {
 	cc?: string[];
 	/** Bcc addresses to include, matched exactly. Unlike `to`, only the bcc field is checked. */
 	bcc?: string[];
+	/** Folders the email was archived from, each matched against the whole name, ignoring case. */
+	folders?: string[];
 }
 
 export interface SearchQuery {
