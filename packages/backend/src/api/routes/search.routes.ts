@@ -118,6 +118,13 @@ export const createSearchRouter = (
 	 *         description: Comma-separated addresses that must appear in Bcc. Only Bcc is checked. Exact addresses only; `*` is rejected.
 	 *         schema:
 	 *           type: string
+	 *       - name: tags
+	 *         in: query
+	 *         required: false
+	 *         description: Comma-separated tags to include, such as Gmail labels or the extra mailboxes of a JMAP email, each matched against the whole tag, ignoring case. Any listed tag may match. Emails indexed before this field existed have no tags until reindexed.
+	 *         schema:
+	 *           type: string
+	 *           example: "Invoices,Travel"
 	 *       - name: sort
 	 *         in: query
 	 *         required: false
@@ -186,10 +193,10 @@ export const createSearchRouter = (
 	 *       - name: field
 	 *         in: query
 	 *         required: true
-	 *         description: The facet field to suggest values for.
+	 *         description: The facet field to suggest values for. `tags` suggests the tags emails carry, matching the start of the tag.
 	 *         schema:
 	 *           type: string
-	 *           enum: [mailboxes, from]
+	 *           enum: [mailboxes, from, tags]
 	 *       - name: query
 	 *         in: query
 	 *         required: false

@@ -46,6 +46,9 @@ export interface SearchFilters {
 	cc?: string[];
 	/** Bcc addresses to include, matched exactly. Unlike `to`, only the bcc field is checked. */
 	bcc?: string[];
+	/** Tags (Gmail labels, extra JMAP mailboxes) to include, each matched against the whole tag,
+	 * ignoring case. Any listed tag may match. */
+	tags?: string[];
 }
 
 export interface SearchQuery {
