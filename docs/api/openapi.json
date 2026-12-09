@@ -377,6 +377,14 @@
           "lastSyncStatusMessage": {
             "type": "string",
             "nullable": true
+          },
+          "selectionRules": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/IngestionSelectionRules"
+              }
+            ],
+            "nullable": true
           }
         },
         "required": [
@@ -420,6 +428,14 @@
               "serviceAccountKeyJson": "{\"type\":\"service_account\",...}",
               "impersonatedAdminEmail": "admin@example.com"
             }
+          },
+          "selectionRules": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/IngestionSelectionRules"
+              }
+            ],
+            "nullable": true
           }
         }
       },
@@ -523,6 +539,96 @@
           },
           "providerConfig": {
             "type": "object"
+          },
+          "selectionRules": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/IngestionSelectionRules"
+              }
+            ],
+            "nullable": true,
+            "description": "Replaces the stored rules. Send null to remove them; leave the field out to keep them."
+          }
+        }
+      },
+      "IngestionSelectionRules": {
+        "type": "object",
+        "description": "What a source archives. Every pattern is case-insensitive and is plain text (exact match), a wildcard (`*` any run of characters, `?` one character) or a regular expression between slashes (`/^noreply/`). Exclude wins over include; an empty include list means everything. At most 200 patterns per list and 200 characters per pattern.",
+        "properties": {
+          "mailboxes": {
+            "type": "object",
+            "description": "Google Workspace and Microsoft 365 only.",
+            "properties": {
+              "include": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "exclude": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "skipIf": {
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "enum": [
+                    "disabled",
+                    "shared",
+                    "room",
+                    "equipment"
+                  ]
+                }
+              }
+            }
+          },
+          "folders": {
+            "type": "object",
+            "description": "Matched against the full folder path; on Google Workspace against every label name.",
+            "properties": {
+              "include": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              },
+              "exclude": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "tags": {
+            "type": "object",
+            "properties": {
+              "exclude": {
+                "type": "array",
+                "items": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "example": {
+          "mailboxes": {
+            "exclude": [
+              "*@old.example.com"
+            ],
+            "skipIf": [
+              "disabled"
+            ]
+          },
+          "folders": {
+            "exclude": [
+              "Junk Email",
+              "Deleted Items/*"
+            ]
           }
         }
       },
@@ -4022,6 +4128,25 @@
             "description": "Filter by attachment presence. Emails indexed before this field existed count as attachment-less until reindexed.",
             "schema": {
               "type": "boolean"
+            }
+          },
+          {
+            "name": "cc",
+            "in": "query",
+            "required": false,
+            "description": "Comma-separated addresses that must appear in Cc. Unlike `to`, which spans To, Cc and Bcc, only Cc is checked. Exact addresses only; `*` is rejected.",
+            "schema": {
+              "type": "string",
+              "example": "alice@example.com"
+            }
+          },
+          {
+            "name": "bcc",
+            "in": "query",
+            "required": false,
+            "description": "Comma-separated addresses that must appear in Bcc. Only Bcc is checked. Exact addresses only; `*` is rejected.",
+            "schema": {
+              "type": "string"
             }
           },
           {

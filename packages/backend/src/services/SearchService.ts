@@ -1,4 +1,11 @@
-import { Index, MeiliSearch, SearchParams, type TaskType } from 'meilisearch';
+import {
+	Index,
+	MeiliSearch,
+	MeiliSearchApiError,
+	MeiliSearchTaskTimeOutError,
+	SearchParams,
+	type TaskType,
+} from 'meilisearch';
 import { config } from '../config';
 import type {
 	SearchQuery,
@@ -56,14 +63,58 @@ export class SearchService {
 	}
 
 	/**
-	 * Waits for a Meilisearch task to reach a terminal state and returns it.
-	 * Throws if the task fails or the wait times out — callers rely on this to
-	 * fail their job so BullMQ retries instead of silently reporting success.
+	 * Waits for a Meilisearch task to reach a terminal state and returns it, whatever that state
+	 * is: a `failed` or `canceled` task is returned, not thrown, so callers must check `status`.
+	 * Throws `MeiliSearchTaskTimeOutError` when MEILI_WAIT_FOR_TASK_TIMEOUT passes first.
+	 *
+	 * An own loop rather than the client's `waitForTask`, which gives up on the first failed
+	 * status request. One dropped poll then failed the job while Meilisearch went on to commit
+	 * the task, so the documents were in the index and the rows still unmarked (#522). Here a
+	 * failed poll is asked again until the deadline; only a definite answer about the task
+	 * itself (404, or any other 4xx that a retry cannot change) is thrown at once.
 	 */
 	public async waitForTask(taskUid: number) {
-		return this.client.tasks.waitForTask(taskUid, {
-			timeout: config.meili.waitForTaskTimeoutMs,
-		});
+		const timeout = config.meili.waitForTaskTimeoutMs;
+		const deadline = Date.now() + timeout;
+		// The client polls every 50 ms for as long as the task runs. Tasks on a large index run
+		// for minutes, so the pause grows instead.
+		let pause = 50;
+
+		for (;;) {
+			const remaining = deadline - Date.now();
+			if (remaining <= 0) {
+				throw new MeiliSearchTaskTimeOutError(taskUid, timeout);
+			}
+			try {
+				// Each request gets its own limit: one that never answers would otherwise hold the
+				// wait until Node's 300 s header timeout, past the deadline.
+				const task = await this.client.tasks.getTask(taskUid, {
+					signal: AbortSignal.timeout(Math.min(remaining, 30_000)),
+				});
+				if (task.status !== 'enqueued' && task.status !== 'processing') {
+					return task;
+				}
+			} catch (error) {
+				const status =
+					error instanceof MeiliSearchApiError ? error.response?.status : undefined;
+				const transient =
+					!(error instanceof MeiliSearchApiError) ||
+					status === 408 ||
+					status === 429 ||
+					(status !== undefined && status >= 500);
+				if (!transient) {
+					throw error;
+				}
+				logger.debug(
+					{ taskUid, error: error instanceof Error ? error.message : String(error) },
+					'Meilisearch task status request failed; asking again'
+				);
+			}
+			await new Promise((resolve) =>
+				setTimeout(resolve, Math.min(pause, Math.max(0, deadline - Date.now())))
+			);
+			pause = Math.min(pause * 2, 2_000);
+		}
 	}
 
 	/**

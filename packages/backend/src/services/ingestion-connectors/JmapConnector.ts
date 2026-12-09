@@ -6,6 +6,7 @@ import type {
 	MailboxUser,
 } from '@open-archiver/types';
 import type { IEmailConnector, ConnectorOptions } from '../EmailProviderFactory';
+import { folderAllowed } from '../../helpers/selectionRules';
 import { findByEmailKey, normalizeEmailAddress } from '../../helpers/emailAddress';
 import { simpleParser, ParsedMail, Attachment, AddressObject } from 'mailparser';
 import { config } from '../../config';
@@ -195,9 +196,13 @@ export class JmapConnector implements IEmailConnector {
 		const paths = new Map<string, string>();
 		const skipped = new Set<string>();
 		for (const mailbox of list) {
-			paths.set(mailbox.id, pathOf(mailbox));
+			const path = pathOf(mailbox);
+			paths.set(mailbox.id, path);
 			const role = mailbox.role?.toLowerCase();
-			if (role === 'drafts' && !config.ingestion.archiveDrafts) {
+			if (!folderAllowed(this.options.selectionRules ?? null, path)) {
+				// Joins the server-side filter below, so nothing in it is listed.
+				skipped.add(mailbox.id);
+			} else if (role === 'drafts' && !config.ingestion.archiveDrafts) {
 				skipped.add(mailbox.id);
 			} else if (!config.app.allInclusiveArchive && (role === 'junk' || role === 'trash')) {
 				skipped.add(mailbox.id);

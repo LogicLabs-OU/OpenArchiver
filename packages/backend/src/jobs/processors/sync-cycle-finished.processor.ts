@@ -3,6 +3,7 @@ import { IngestionService } from '../../services/IngestionService';
 import { SyncSessionService } from '../../services/SyncSessionService';
 import { logger } from '../../config/logger';
 import { IngestionStatus } from '@open-archiver/types';
+import { isPermissionBlockedNote } from '../helpers/selectSourceMailboxes';
 
 interface ISyncCycleFinishedJob {
 	ingestionSourceId: string;
@@ -51,6 +52,17 @@ export default async (job: Job<ISyncCycleFinishedJob>) => {
 			logger.error(
 				{ ingestionSourceId, sessionId, errors: notes },
 				'Sync cycle finished with errors.'
+			);
+		} else if (session.errorMessages.some(isPermissionBlockedNote)) {
+			// Every mailbox that ran is fine, but the selection rules are holding others back
+			// because Exchange refuses to report mailbox types. Shown as 'error' so an operator
+			// notices; the scheduler keeps syncing 'error' sources, so this clears by itself once
+			// the permission is granted.
+			status = 'error';
+			message = `Sync cycle finished, but some mailboxes are not being archived:\n${notes}`;
+			logger.warn(
+				{ ingestionSourceId, sessionId },
+				'Sync cycle finished with mailboxes held back for a missing permission.'
 			);
 		} else {
 			message = isInitialImport

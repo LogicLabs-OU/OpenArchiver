@@ -69,11 +69,15 @@ export class SyncSessionService {
 	/**
 	 * Creates a new sync session for a given ingestion source and returns its ID.
 	 * Must be called before any process-mailbox jobs are dispatched.
+	 *
+	 * `notes` seeds the session's message list, which the finalizer appends to the source's status
+	 * message; used for the count of mailboxes left out by selection rules.
 	 */
 	public static async create(
 		ingestionSourceId: string,
 		totalMailboxes: number,
-		isInitialImport: boolean
+		isInitialImport: boolean,
+		notes: string[] = []
 	): Promise<string> {
 		const [session] = await db
 			.insert(syncSessions)
@@ -83,7 +87,7 @@ export class SyncSessionService {
 				isInitialImport,
 				completedMailboxes: 0,
 				failedMailboxes: 0,
-				errorMessages: [],
+				errorMessages: notes,
 			})
 			.returning({ id: syncSessions.id });
 

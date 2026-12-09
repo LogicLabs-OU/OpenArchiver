@@ -1,4 +1,4 @@
-import { and, asc, eq, isNull, lt, or, sql } from 'drizzle-orm';
+import { and, asc, eq, inArray, isNull, lt, or, sql } from 'drizzle-orm';
 import type { IngestionSource, MailboxDirectoryFacts, MailboxUser } from '@open-archiver/types';
 import { db } from '../database';
 import { ingestionSources } from '../database/schema/ingestion-sources';
@@ -6,6 +6,7 @@ import { mailboxes } from '../database/schema/mailboxes';
 import { logger } from '../config/logger';
 import { normalizeEmailAddress } from '../helpers/emailAddress';
 import { mapWithConcurrency } from '../helpers/mapWithConcurrency';
+import { rulesNeedMailboxTypes, type StatedMailboxType } from '../helpers/selectionRules';
 
 /** Rows written per statement. A hundred-thousand-user tenant must not become one giant insert. */
 const UPSERT_PAGE_SIZE = 500;
@@ -143,8 +144,16 @@ export class MailboxRegistryService {
 			return;
 		}
 
+		// A source whose selection rules hold mailboxes back until their type is known asks again
+		// every cycle: the pause would keep those mailboxes out of the archive for up to a week
+		// after the permission is granted. While it is still missing, the pass stops at the first
+		// refusal, so this costs at most PURPOSE_CONCURRENCY requests per cycle.
 		const forbiddenAt = source.syncState?.mailboxSettingsForbiddenAt;
-		if (forbiddenAt && Date.now() - new Date(forbiddenAt).getTime() < FORBIDDEN_RETRY_MS) {
+		if (
+			forbiddenAt &&
+			Date.now() - new Date(forbiddenAt).getTime() < FORBIDDEN_RETRY_MS &&
+			!rulesNeedMailboxTypes(source.provider, source.selectionRules)
+		) {
 			return;
 		}
 
@@ -214,6 +223,23 @@ export class MailboxRegistryService {
 			return;
 		}
 
+		// Answered without a refusal, so the permission is there now. The remembered refusal goes,
+		// or this cycle's status note would still blame the permission and other sources' pause
+		// logic would keep treating the tenant as refusing.
+		if (forbiddenAt && results.some((result) => result.status === 'fulfilled')) {
+			await db
+				.update(ingestionSources)
+				.set({
+					syncState: sql`coalesce(${ingestionSources.syncState}, '{}'::jsonb) - 'mailboxSettingsForbiddenAt'`,
+					updatedAt: new Date(),
+				})
+				.where(eq(ingestionSources.id, source.id));
+			logger.info(
+				{ ingestionSourceId: source.id },
+				'Mailbox purposes are readable again for this source'
+			);
+		}
+
 		const checkedAt = new Date();
 		let classified = 0;
 		for (const [index, result] of results.entries()) {
@@ -246,6 +272,69 @@ export class MailboxRegistryService {
 				'Refreshed provider mailbox classifications'
 			);
 		}
+	}
+
+	/**
+	 * What each given address of one source group has been stated to be, for the selection rules.
+	 * Only statements count, never inferences:
+	 *
+	 * 1. An administrator marking the mailbox as a person on the Seats page.
+	 * 2. The type Exchange reports (`userPurpose`, read by `refreshPurposes` during the sync).
+	 * 3. An administrator marking it as shared, which the Seats page only allows where Exchange
+	 *    reports nothing.
+	 *
+	 * `checked` says whether Exchange has been asked about the mailbox yet, whatever it answered.
+	 * Rows are limited to the source's own group, because the registry is keyed by address alone:
+	 * an address listed by another source (a second tenant, a migration) must not lend its type.
+	 *
+	 * The resolved seat `kind` is deliberately not used. It is a billing classification: it calls
+	 * `info@` or `support@` shared from the name alone, and any unlicensed account shared, which is
+	 * a fair guess for a bill and the wrong basis for not archiving someone's mail.
+	 */
+	public static async statedTypesByAddress(
+		rootSourceId: string,
+		addresses: string[]
+	): Promise<Map<string, StatedMailboxType>> {
+		const types = new Map<string, StatedMailboxType>();
+		for (let i = 0; i < addresses.length; i += UPSERT_PAGE_SIZE) {
+			const rows = await db
+				.select({
+					address: mailboxes.address,
+					adminKind: mailboxes.adminKind,
+					providerKind: mailboxes.providerKind,
+					purposeCheckedAt: mailboxes.purposeCheckedAt,
+				})
+				.from(mailboxes)
+				.where(
+					and(
+						eq(mailboxes.rootSourceId, rootSourceId),
+						inArray(mailboxes.address, addresses.slice(i, i + UPSERT_PAGE_SIZE))
+					)
+				);
+			for (const row of rows) {
+				const kind =
+					row.adminKind === 'user' ? 'user' : (row.providerKind ?? row.adminKind);
+				types.set(row.address, {
+					...(kind ? { kind } : {}),
+					checked: row.purposeCheckedAt !== null,
+				});
+			}
+		}
+		return types;
+	}
+
+	/**
+	 * Whether Exchange refused to report mailbox types for this source recently. Set by
+	 * `refreshPurposes` when the app registration lacks MailboxSettings.Read.
+	 */
+	public static async purposeLookupForbidden(sourceId: string): Promise<boolean> {
+		const [row] = await db
+			.select({ syncState: ingestionSources.syncState })
+			.from(ingestionSources)
+			.where(eq(ingestionSources.id, sourceId));
+		const forbiddenAt = (row?.syncState as { mailboxSettingsForbiddenAt?: string } | null)
+			?.mailboxSettingsForbiddenAt;
+		return !!forbiddenAt && Date.now() - new Date(forbiddenAt).getTime() < FORBIDDEN_RETRY_MS;
 	}
 
 	/**

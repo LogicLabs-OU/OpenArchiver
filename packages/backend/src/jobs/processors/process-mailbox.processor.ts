@@ -16,6 +16,7 @@ import { indexingQueue, ingestionQueue } from '../queues';
 import { SyncSessionService } from '../../services/SyncSessionService';
 import { isMailboxUnavailableError } from '../../services/ingestion-connectors/MicrosoftConnector';
 import { unlink } from 'fs/promises';
+import { compileSelectionRules, messageAllowed } from '../../helpers/selectionRules';
 
 /**
  * Handles ingestion of emails for a single user's mailbox.
@@ -131,6 +132,7 @@ export const processMailboxProcessor = async (job: Job<IProcessMailboxJob>) => {
 		// detection to one of them later cannot quietly start discarding imported mail.
 		const isFileImport = IngestionService.returnFileBasedIngestions().includes(source.provider);
 		const archiveDrafts = isFileImport || config.ingestion.archiveDrafts;
+		const selectionRules = compileSelectionRules(source.selectionRules);
 
 		// Pre-check for duplicates without fetching full email content.
 		// Scoped to this specific mailbox (userEmail) so that different recipients
@@ -213,10 +215,17 @@ export const processMailboxProcessor = async (job: Job<IProcessMailboxJob>) => {
 			// Counted as seen but neither archived nor failed, matching how a deduplicated message
 			// is already accounted for. Counting it as a failure would flip the source to 'error'
 			// and throw away the run's sync state.
-			if (email.isDraft && !archiveDrafts) {
+			// The source's folder and tag rules, checked on every message whatever the connector
+			// already filtered: this is where tag rules apply, and it covers a connector that only
+			// learns a message's folder by parsing it (Mbox). Accounted like a draft: seen, not
+			// archived, not a failure.
+			const excludedByRules = !messageAllowed(selectionRules, source.provider, email);
+			if ((email.isDraft && !archiveDrafts) || excludedByRules) {
 				logger.debug(
 					{ ingestionSourceId, userEmail, emailId: email.id, path: email.path },
-					'Skipping unsent draft'
+					excludedByRules
+						? 'Skipping message left out by selection rules'
+						: 'Skipping unsent draft'
 				);
 				// processEmail owns this cleanup normally, and it is not being called.
 				await unlink(email.tempFilePath).catch((err) =>
