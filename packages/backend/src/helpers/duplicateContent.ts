@@ -7,6 +7,8 @@ export interface ArchivedContentFingerprint {
 	storedContentHash: string;
 	/** Content hashes of separately stored attachments. */
 	attachmentHashes: readonly string[];
+	/** Whether the archived message had any attachments. */
+	hasAttachments: boolean;
 }
 
 export function sha256Hex(content: Uint8Array): string {
@@ -14,8 +16,9 @@ export function sha256Hex(content: Uint8Array): string {
 }
 
 /**
- * Attachment rows are content-deduplicated, so a message's attachment identity is a set of
- * content hashes rather than the order or multiplicity in which the MIME parts appeared.
+ * Attachment rows are content-deduplicated, so their hashes describe a set. New messages also
+ * carry a hash of the original MIME bytes; legacy rows with attachments cannot use this set alone
+ * because it does not retain repeated-part multiplicity.
  */
 export function normalizeAttachmentHashes(hashes: Iterable<string>): string[] {
 	return [...new Set(hashes)].sort();
@@ -29,9 +32,9 @@ export function sameAttachmentContent(left: Iterable<string>, right: Iterable<st
 
 /**
  * Compare only evidence that is persisted for both messages. New rows use the original MIME hash,
- * which includes headers and all attachments. For older rows without it, fall back to the exact
- * stored EML hash plus attachment hashes; this is deliberately conservative and may retain a
- * duplicate rather than discard a message whose original content cannot be proven equal.
+ * which includes headers and all attachments. For older rows, the stored EML is sufficient only
+ * when both rows are known to be attachment-free. Legacy attachment links lose repeated-part
+ * multiplicity, so those rows cannot safely be collapsed based on their stored representation.
  */
 export function sameArchivedContent(
 	left: ArchivedContentFingerprint,
@@ -43,6 +46,10 @@ export function sameArchivedContent(
 
 	if (left.rawContentHash && right.rawContentHash) {
 		return left.rawContentHash === right.rawContentHash;
+	}
+
+	if (left.hasAttachments || right.hasAttachments) {
+		return false;
 	}
 
 	return left.storedContentHash === right.storedContentHash;

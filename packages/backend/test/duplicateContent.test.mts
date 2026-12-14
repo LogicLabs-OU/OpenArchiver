@@ -28,11 +28,13 @@ describe('duplicate content fingerprints', () => {
 					rawContentHash: 'raw-a',
 					storedContentHash: 'stored',
 					attachmentHashes: ['attachment'],
+					hasAttachments: true,
 				},
 				{
 					rawContentHash: 'raw-b',
 					storedContentHash: 'stored',
 					attachmentHashes: ['attachment'],
+					hasAttachments: true,
 				}
 			),
 			false
@@ -46,26 +48,45 @@ describe('duplicate content fingerprints', () => {
 					rawContentHash: 'raw',
 					storedContentHash: 'stored',
 					attachmentHashes: ['attachment-a'],
+					hasAttachments: true,
 				},
 				{
 					rawContentHash: 'raw',
 					storedContentHash: 'stored',
 					attachmentHashes: ['attachment-b'],
+					hasAttachments: true,
 				}
 			),
 			false
 		);
 	});
 
-	test('legacy rows require both stored EML and attachment hashes to match', () => {
+	test('legacy attachment-free rows can be compared by their exact stored EML hash', () => {
 		const legacy = {
 			rawContentHash: null,
 			storedContentHash: 'stored',
-			attachmentHashes: ['attachment'],
+			attachmentHashes: [],
+			hasAttachments: false,
 		};
 		assert.equal(sameArchivedContent(legacy, { ...legacy }), true);
 		assert.equal(
 			sameArchivedContent(legacy, { ...legacy, storedContentHash: 'different' }),
+			false
+		);
+	});
+
+	test('legacy attachment rows are retained when repeated-part multiplicity is unknown', () => {
+		const legacy = {
+			rawContentHash: null,
+			storedContentHash: 'stored',
+			attachmentHashes: ['attachment'],
+			hasAttachments: true,
+		};
+		assert.equal(
+			sameArchivedContent(legacy, {
+				...legacy,
+				attachmentHashes: ['attachment', 'attachment'],
+			}),
 			false
 		);
 	});

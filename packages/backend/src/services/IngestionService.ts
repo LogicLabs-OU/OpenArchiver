@@ -1724,10 +1724,11 @@ export class IngestionService {
 			);
 			if (
 				!effectiveSource.preserveOriginalFile &&
-				groupMatches.some((row) => !row.rawContentHashSha256)
+				email.attachments.length === 0 &&
+				groupMatches.some((row) => !row.rawContentHashSha256 && !row.hasAttachments)
 			) {
-				// Legacy rows have no original-content hash. Compare the exact stored representation
-				// and attachment blobs; if equality cannot be proven, retain both messages.
+				// Legacy attachment-free rows retain the original EML bytes. Attachment-bearing legacy
+				// rows cannot prove repeated-part multiplicity and are never collapsed by fallback.
 				normalizedEmlBuffer = await stripAttachmentsFromEml(rawEmlBuffer, email.receivedAt);
 			}
 			const incomingStoredContentHash = effectiveSource.preserveOriginalFile
@@ -1742,11 +1743,13 @@ export class IngestionService {
 						rawContentHash: candidate.rawContentHashSha256,
 						storedContentHash: candidate.storageHashSha256,
 						attachmentHashes: attachmentHashesByEmail.get(candidate.id) ?? [],
+						hasAttachments: candidate.hasAttachments,
 					},
 					{
 						rawContentHash: rawContentHashSha256,
 						storedContentHash: incomingStoredContentHash,
 						attachmentHashes: incomingAttachmentHashes,
+						hasAttachments: email.attachments.length > 0,
 					}
 				)
 			);

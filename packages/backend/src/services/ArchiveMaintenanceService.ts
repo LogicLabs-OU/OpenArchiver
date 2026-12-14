@@ -78,9 +78,10 @@ export class ArchiveMaintenanceService {
 	 *
 	 * The group uses the same source, normalized mailbox and Message-ID as ingestion, plus a
 	 * fingerprint of the original MIME bytes and separately stored attachment hashes. Older rows
-	 * without an original hash fall back to the stored EML hash and attachment hashes. Different
-	 * content sharing a Message-ID therefore gets its own survivor instead of being treated as a
-	 * duplicate. A held copy ranks first within its exact-content group and is never removed.
+	 * without an original hash use the stored EML hash only when known to be attachment-free;
+	 * attachment-bearing legacy rows are isolated because their original part multiplicity is unknown.
+	 * Different content sharing a Message-ID therefore gets its own survivor. A held copy ranks first
+	 * within its exact-content group and is never removed.
 	 *
 	 * Merge groups need nothing extra here: a child source writes its rows under its root's id (the
 	 * `effectiveSource` rule), so they already sit inside one source's partition.
@@ -104,7 +105,9 @@ export class ArchiveMaintenanceService {
 			case
 				when ${archivedEmails.rawContentHashSha256} is not null
 					then 'raw:' || ${archivedEmails.rawContentHashSha256}
-				else 'stored:' || ${archivedEmails.storageHashSha256}
+				when ${archivedEmails.hasAttachments} = false and ${attachmentSignature} = ''
+					then 'stored:' || ${archivedEmails.storageHashSha256}
+				else 'legacy-unknown:' || cast(${archivedEmails.id} as text)
 			end
 		) || ':attachments:' || ${attachmentSignature}`;
 		const partition = sql`partition by ${archivedEmails.ingestionSourceId}, ${mailbox}, ${archivedEmails.messageIdHeader}, ${contentSignature}`;
