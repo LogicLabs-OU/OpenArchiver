@@ -213,8 +213,7 @@ export class JmapConnector implements IEmailConnector {
 
 	public async *fetchEmails(
 		userEmail: string,
-		syncState?: SyncState | null,
-		checkDuplicate?: (messageId: string, internetMessageId?: string) => Promise<boolean>
+		syncState?: SyncState | null
 	): AsyncGenerator<EmailObject | null> {
 		const { accountId, maxObjectsInGet } = await this.retry(() => this.client.session(), {
 			call: 'session',
@@ -231,14 +230,13 @@ export class JmapConnector implements IEmailConnector {
 					storedState,
 					pageSize,
 					mailboxes,
-					userEmail,
-					checkDuplicate
+					userEmail
 				);
 				return;
 			} catch (error) {
 				// The server no longer keeps that state (RFC 8620 §5.2: kept at least 30 days
-				// only). Listing everything again is safe: the duplicate check skips what is
-				// already archived before anything is downloaded.
+				// only). Listing everything again is safe: processEmail compares fetched content
+				// against the archive before deciding whether anything is a duplicate.
 				if (
 					!(error instanceof JmapMethodError) ||
 					error.type !== 'cannotCalculateChanges'
@@ -252,7 +250,7 @@ export class JmapConnector implements IEmailConnector {
 			}
 		}
 
-		yield* this.fetchAll(accountId, pageSize, mailboxes, userEmail, checkDuplicate);
+		yield* this.fetchAll(accountId, pageSize, mailboxes, userEmail);
 	}
 
 	/** Later runs: every message created or updated since the stored state, page by page. */
@@ -261,8 +259,7 @@ export class JmapConnector implements IEmailConnector {
 		sinceState: string,
 		pageSize: number,
 		mailboxes: { paths: Map<string, string>; skipped: Set<string> },
-		userEmail: string,
-		checkDuplicate?: (messageId: string, internetMessageId?: string) => Promise<boolean>
+		userEmail: string
 	): AsyncGenerator<EmailObject | null> {
 		let state = sinceState;
 		for (;;) {
@@ -274,7 +271,7 @@ export class JmapConnector implements IEmailConnector {
 			// Updated as well as created: moving a message out of Junk or Trash is an update, and
 			// that is when it becomes archivable. Destroyed ids are ignored; the archive keeps them.
 			const ids = [...(changes.created ?? []), ...(changes.updated ?? [])] as string[];
-			yield* this.fetchByIds(accountId, ids, pageSize, mailboxes, userEmail, checkDuplicate);
+			yield* this.fetchByIds(accountId, ids, pageSize, mailboxes, userEmail);
 			state = changes.newState;
 			this.newState = state;
 			if (!changes.hasMoreChanges) {
@@ -295,8 +292,7 @@ export class JmapConnector implements IEmailConnector {
 		accountId: string,
 		pageSize: number,
 		mailboxes: { paths: Map<string, string>; skipped: Set<string> },
-		userEmail: string,
-		checkDuplicate?: (messageId: string, internetMessageId?: string) => Promise<boolean>
+		userEmail: string
 	): AsyncGenerator<EmailObject | null> {
 		const initial = await this.call([['Email/get', { accountId, ids: [] }, '0']], {
 			call: 'Email/get',
@@ -334,7 +330,7 @@ export class JmapConnector implements IEmailConnector {
 				ids = result['0'].ids ?? [];
 			} catch (error) {
 				// The anchor itself was deleted. Continuing by position may revisit a few
-				// messages, which the duplicate check then skips without downloading them.
+				// messages; processEmail safely recognizes already-archived content after fetch.
 				if (error instanceof JmapMethodError && error.type === 'anchorNotFound') {
 					anchor = null;
 					continue;
@@ -342,7 +338,7 @@ export class JmapConnector implements IEmailConnector {
 				throw error;
 			}
 
-			yield* this.fetchByIds(accountId, ids, pageSize, mailboxes, userEmail, checkDuplicate);
+			yield* this.fetchByIds(accountId, ids, pageSize, mailboxes, userEmail);
 			listed += ids.length;
 			// Only an empty page ends the listing. A short one proves nothing: the server may
 			// clamp `limit` to a cap it never advertises (RFC 8620 §5.5), and treating that first
@@ -362,8 +358,7 @@ export class JmapConnector implements IEmailConnector {
 		ids: string[],
 		pageSize: number,
 		mailboxes: { paths: Map<string, string>; skipped: Set<string> },
-		userEmail: string,
-		checkDuplicate?: (messageId: string, internetMessageId?: string) => Promise<boolean>
+		userEmail: string
 	): AsyncGenerator<EmailObject | null> {
 		for (let i = 0; i < ids.length; i += pageSize) {
 			const result = await this.call(
@@ -393,9 +388,6 @@ export class JmapConnector implements IEmailConnector {
 				}
 				const isDraft = email.keywords?.$draft === true;
 				if (isDraft && !config.ingestion.archiveDrafts) {
-					continue;
-				}
-				if (checkDuplicate && (await checkDuplicate(email.id, email.messageId?.[0]))) {
 					continue;
 				}
 				yield await this.fetchMessageOrSkip(email, kept, isDraft, userEmail);

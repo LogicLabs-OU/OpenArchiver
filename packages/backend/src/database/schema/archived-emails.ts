@@ -22,8 +22,8 @@ export const archivedEmails = pgTable(
 			.references(() => ingestionSources.id, { onDelete: 'cascade' }),
 		userEmail: text('user_email').notNull(),
 		messageIdHeader: text('message_id_header'),
-		/** The provider-specific message ID (e.g., Gmail API ID, Graph API ID).
-		 * Used by the pre-fetch duplicate check to avoid unnecessary API calls during retries. */
+		/** Provider-specific message ID. Used for safe pre-fetch checks only when the provider's
+		 * ID is immutable and identifies unchanged message content (currently Gmail). */
 		providerMessageId: text('provider_message_id'),
 		sentAt: timestamp('sent_at', { withTimezone: true }).notNull(),
 		subject: text('subject'),
@@ -32,6 +32,8 @@ export const archivedEmails = pgTable(
 		recipients: jsonb('recipients'),
 		storagePath: text('storage_path').notNull(),
 		storageHashSha256: text('storage_hash_sha256').notNull(),
+		/** SHA-256 of the original MIME message, before attachment normalization. */
+		rawContentHashSha256: text('raw_content_hash_sha256'),
 		sizeBytes: bigint('size_bytes', { mode: 'number' }).notNull(),
 		isIndexed: boolean('is_indexed').notNull().default(false),
 		/** Number of failed indexing attempts. The reconcile job stops retrying an
@@ -48,10 +50,8 @@ export const archivedEmails = pgTable(
 	(table) => [
 		index('thread_id_idx').on(table.threadId),
 		index('provider_msg_source_idx').on(table.providerMessageId, table.ingestionSourceId),
-		// Mirror of provider_msg_source_idx for the messageIdHeader dedup branch. Without
-		// this, doesEmailExist's OR (providerMessageId | messageIdHeader) and processEmail's
-		// messageIdHeader lookups sequential-scan archived_emails on every ingested email,
-		// pinning multiple CPU cores during re-syncs of large archives.
+		// Supports processEmail's messageIdHeader candidate lookup. Without this, each ingestion
+		// would sequential-scan archived_emails, pinning multiple CPU cores during large re-syncs.
 		index('msgid_header_source_idx').on(table.messageIdHeader, table.ingestionSourceId),
 		// Supports the preserve-original / GoBD byte-hash dedup (hashDuplicate and
 		// hashExistingOther in IngestionService.processEmail), which filter on

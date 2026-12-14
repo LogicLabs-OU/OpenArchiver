@@ -8,6 +8,8 @@ import type {
 import { db } from '../database';
 import {
 	archivedEmails,
+	attachments,
+	emailAttachments,
 	emailLegalHolds,
 	emailRetentionLabels,
 	legalHolds,
@@ -22,7 +24,7 @@ import { logger } from '../config/logger';
 /** The one job id a duplicate sweep ever runs under, whatever its scope, so two cannot overlap. */
 const CLEANUP_JOB_ID = 'cleanup-duplicates';
 
-/** Surplus rows fetched per page. Each carries two ids and two hashes, so a page stays small. */
+/** Surplus rows fetched per page. The ranked query returns only IDs and protection flags. */
 const PAGE_SIZE = 500;
 
 /**
@@ -38,21 +40,6 @@ const PAGE_SIZE = 500;
  * remove data the operator did not agree to lose.
  */
 export class ArchiveMaintenanceService {
-	/**
-	 * Surplus rows, numbered within their group so the survivor can be told from the copies.
-	 *
-	 * The group is `(source, mailbox, Message-ID)` — the same triple the dedup in IngestionService
-	 * compares, mailbox included and reduced through the same `lower(btrim(...))`. Grouping on the
-	 * raw column instead would miss a mailbox the provider re-cased between syncs, which is exactly
-	 * the pair the dedup treats as one mailbox and this sweep therefore has to treat as one too.
-	 *
-	 * `rank = 1` is the row that stays. The ordering puts a row under legal hold first, so a hold is
-	 * never dropped, and otherwise keeps the earliest. The survivor's hash rides along on every row,
-	 * so a copy whose content differs from it can be refused without a second query.
-	 *
-	 * Merge groups need nothing extra here: a child source writes its rows under its root's id (the
-	 * `effectiveSource` rule), so they already sit inside one source's partition.
-	 */
 	/**
 	 * Whether a row carries a compliance obligation that forbids removing it.
 	 *
@@ -87,48 +74,57 @@ export class ArchiveMaintenanceService {
 	)`;
 
 	/**
-	 * Surplus rows, numbered within their group so the survivor can be told from the copies.
+	 * Surplus rows, numbered within their message-and-content group.
 	 *
-	 * The group is `(source, mailbox, Message-ID)` — the same triple the dedup in IngestionService
-	 * compares, mailbox included and reduced through the same `lower(btrim(...))`. Grouping on the
-	 * raw column instead would miss a mailbox the provider re-cased between syncs, which is exactly
-	 * the pair the dedup treats as one mailbox and this sweep therefore has to treat as one too.
-	 *
-	 * `rank = 1` is the row that stays. A protected row sorts first, so if the group is ever allowed
-	 * to be touched the protected copy is the one kept; otherwise the earliest is. `isProtected` is
-	 * the group's verdict rather than the row's — see the column. The survivor's hash rides along on
-	 * every row, so a copy whose content differs from it can be refused without a second query.
+	 * The group uses the same source, normalized mailbox and Message-ID as ingestion, plus a
+	 * fingerprint of the original MIME bytes and separately stored attachment hashes. Older rows
+	 * without an original hash fall back to the stored EML hash and attachment hashes. Different
+	 * content sharing a Message-ID therefore gets its own survivor instead of being treated as a
+	 * duplicate. A held copy ranks first within its exact-content group and is never removed.
 	 *
 	 * Merge groups need nothing extra here: a child source writes its rows under its root's id (the
 	 * `effectiveSource` rule), so they already sit inside one source's partition.
 	 */
 	static #rankedDuplicates(ingestionSourceId?: string) {
 		const mailbox = sql`lower(btrim(${archivedEmails.userEmail}))`;
-		const partition = sql`partition by ${archivedEmails.ingestionSourceId}, ${mailbox}, ${archivedEmails.messageIdHeader}`;
+		const attachmentSignatures = db
+			.select({
+				emailId: emailAttachments.emailId,
+				signature:
+					sql<string>`string_agg(distinct ${attachments.contentHashSha256}, ',' order by ${attachments.contentHashSha256})`.as(
+						'signature'
+					),
+			})
+			.from(emailAttachments)
+			.innerJoin(attachments, eq(emailAttachments.attachmentId, attachments.id))
+			.groupBy(emailAttachments.emailId)
+			.as('attachment_signatures');
+		const attachmentSignature = sql<string>`coalesce(${attachmentSignatures.signature}, '')`;
+		const contentSignature = sql<string>`(
+			case
+				when ${archivedEmails.rawContentHashSha256} is not null
+					then 'raw:' || ${archivedEmails.rawContentHashSha256}
+				else 'stored:' || ${archivedEmails.storageHashSha256}
+			end
+		) || ':attachments:' || ${attachmentSignature}`;
+		const partition = sql`partition by ${archivedEmails.ingestionSourceId}, ${mailbox}, ${archivedEmails.messageIdHeader}, ${contentSignature}`;
 		const order = sql`order by ${this.#protectedRow} desc, ${archivedEmails.archivedAt} asc, ${archivedEmails.id} asc`;
 
 		return db
 			.select({
 				id: archivedEmails.id,
-				hash: archivedEmails.storageHashSha256,
-				// Group-level, not row-level. A hold is placed on a message, and both rows are
-				// that message; removing either one changes the archive for a message someone is
-				// obliged to preserve unchanged. So one protected copy freezes the whole group
-				// rather than merely electing itself the survivor.
+				// Group-level, not row-level. A held copy freezes only its exact-content group.
 				isProtected: sql<boolean>`bool_or(${this.#protectedRow}) over (${partition})`.as(
 					'is_protected'
 				),
 				rank: sql<number>`row_number() over (${partition} ${order})`.as('rank'),
-				keptHash:
-					sql<string>`first_value(${archivedEmails.storageHashSha256}) over (${partition} ${order})`.as(
-						'kept_hash'
-					),
 				groupKey:
-					sql<string>`${archivedEmails.ingestionSourceId} || ':' || ${mailbox} || ':' || ${archivedEmails.messageIdHeader}`.as(
+					sql<string>`${archivedEmails.ingestionSourceId} || ':' || ${mailbox} || ':' || ${archivedEmails.messageIdHeader} || ':' || ${contentSignature}`.as(
 						'group_key'
 					),
 			})
 			.from(archivedEmails)
+			.leftJoin(attachmentSignatures, eq(attachmentSignatures.emailId, archivedEmails.id))
 			.where(
 				ingestionSourceId
 					? and(
@@ -144,8 +140,8 @@ export class ArchiveMaintenanceService {
 	 * How many surplus rows a sweep would remove, and how many it would refuse on policy grounds.
 	 *
 	 * `duplicates` excludes protected copies, so the confirmation never quotes a figure that policy
-	 * will then decline to act on. It remains an upper bound for one reason only: a copy whose
-	 * content differs from the row being kept is detected during the sweep, not here.
+	 * will then decline to act on. Distinct content sharing a Message-ID is partitioned separately
+	 * and is never counted as a duplicate.
 	 */
 	public static async countDuplicates(
 		ingestionSourceId?: string
@@ -205,9 +201,10 @@ export class ArchiveMaintenanceService {
 	 * Deletion goes through `ArchivedEmailService.deleteArchivedEmail` rather than a delete of its
 	 * own, because that method already gets right the parts that are easy to get wrong: it refuses a
 	 * row under legal hold, it reference-counts the stored `.eml` and the attachment blobs so a file
-	 * the surviving row still points at is left alone — duplicates always share that file, since its
-	 * name derives from the Message-ID — and it waits for the Meilisearch document to be removed
-	 * before the row goes, so this cleanup cannot leave behind the orphans of #446.
+	 * a surviving row still points at is left alone. Rows share a stored file only after ingestion
+	 * has verified their complete content fingerprints match. It also waits for the Meilisearch
+	 * document to be removed before the row goes, so this cleanup cannot leave behind the orphans of
+	 * #446.
 	 *
 	 * The walk is a keyset on `id`, not an offset, and that is what makes it stable while it
 	 * deletes: rows only ever disappear from behind the cursor, and removing a copy cannot change
@@ -224,7 +221,9 @@ export class ArchiveMaintenanceService {
 		let examined = 0;
 		let removed = 0;
 		let skippedProtected = 0;
-		let skippedContentDiffers = 0;
+		// Kept in the result for API compatibility. Different-content rows are separate groups and
+		// are never deletion candidates, so this remains zero by construction.
+		const skippedContentDiffers = 0;
 		let skippedFailed = 0;
 		let cursor: string | null = null;
 
@@ -233,8 +232,6 @@ export class ArchiveMaintenanceService {
 			const page = await db
 				.select({
 					id: ranked.id,
-					hash: ranked.hash,
-					keptHash: ranked.keptHash,
 					isProtected: ranked.isProtected,
 				})
 				.from(ranked)
@@ -263,15 +260,6 @@ export class ArchiveMaintenanceService {
 					skippedProtected++;
 					continue;
 				}
-
-				// The rule that makes this safe to offer at all. Two rows can share a Message-ID
-				// without being the same email — an id reused by a sender, a draft later sent under
-				// it — and collapsing those would lose a message rather than a duplicate.
-				if (row.hash !== row.keptHash) {
-					skippedContentDiffers++;
-					continue;
-				}
-
 				try {
 					await ArchivedEmailService.deleteArchivedEmail(row.id, actor, actorIp);
 					removed++;

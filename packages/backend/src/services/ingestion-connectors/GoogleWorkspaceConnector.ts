@@ -237,7 +237,7 @@ export class GoogleWorkspaceConnector implements IEmailConnector {
 	public async *fetchEmails(
 		userEmail: string,
 		syncState?: SyncState | null,
-		checkDuplicate?: (messageId: string) => Promise<boolean>
+		checkDuplicate?: (providerMessageId: string) => Promise<boolean>
 	): AsyncGenerator<EmailObject> {
 		const authClient = this.getAuthClient(userEmail, [
 			'https://www.googleapis.com/auth/gmail.readonly',
@@ -477,7 +477,7 @@ export class GoogleWorkspaceConnector implements IEmailConnector {
 	private async *fetchAllMessagesForUser(
 		gmail: gmail_v1.Gmail,
 		userEmail: string,
-		checkDuplicate?: (messageId: string) => Promise<boolean>
+		checkDuplicate?: (providerMessageId: string) => Promise<boolean>
 	): AsyncGenerator<EmailObject> {
 		// Capture the history ID at the start to ensure no emails are missed during the import process.
 		// Any emails arriving during this import will be covered by the next sync starting from this point.

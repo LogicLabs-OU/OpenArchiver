@@ -134,17 +134,14 @@ export const processMailboxProcessor = async (job: Job<IProcessMailboxJob>) => {
 		const archiveDrafts = isFileImport || config.ingestion.archiveDrafts;
 		const selectionRules = compileSelectionRules(source.selectionRules);
 
-		// Pre-check for duplicates without fetching full email content.
-		// Scoped to this specific mailbox (userEmail) so that different recipients
-		// of the same email each get their own archived row — only skipping when
-		// THIS mailbox already has the email (re-sync idempotency).
-		const checkDuplicate = async (messageId: string, internetMessageId?: string) => {
+		// Fast pre-check is safe only for immutable provider IDs (currently Gmail IDs).
+		// RFC Message-ID and updateable provider IDs must be verified against fetched MIME content.
+		const checkDuplicate = async (providerMessageId: string) => {
 			return await IngestionService.doesEmailExist(
-				messageId,
+				providerMessageId,
 				ingestionSourceId,
 				userEmail,
-				groupIds,
-				internetMessageId
+				groupIds
 			);
 		};
 

@@ -359,8 +359,7 @@ export class ImapConnector implements IEmailConnector {
 
 	public async *fetchEmails(
 		userEmail: string,
-		syncState?: SyncState | null,
-		checkDuplicate?: (messageId: string) => Promise<boolean>
+		syncState?: SyncState | null
 	): AsyncGenerator<EmailObject | null> {
 		try {
 			// list all mailboxes first
@@ -479,8 +478,7 @@ export class ImapConnector implements IEmailConnector {
 								}
 
 								// A draft filed outside the Drafts folder — the folder filter above
-								// cannot see these, and skipping here means the body is never
-								// fetched, same as for a duplicate.
+								// cannot see these, and skipping here means the body is never fetched.
 								if (!config.ingestion.archiveDrafts && msg.flags?.has('\\Draft')) {
 									logger.debug(
 										{ mailboxPath, uid: msg.uid },
@@ -489,32 +487,12 @@ export class ImapConnector implements IEmailConnector {
 									continue;
 								}
 
-								// Duplicate check against the Message-ID from the envelope.
-								// If a duplicate is found we skip fetching the full source entirely,
-								// avoiding loading attachment binary data into memory for known emails.
-								if (checkDuplicate && msg.envelope?.messageId) {
-									const isDuplicate = await checkDuplicate(
-										msg.envelope.messageId
-									);
-									if (isDuplicate) {
-										logger.debug(
-											{
-												mailboxPath,
-												uid: msg.uid,
-												messageId: msg.envelope.messageId,
-											},
-											'Skipping duplicate email (pre-check)'
-										);
-										continue;
-									}
-								}
-
 								if (msg.envelope) {
 									uidsToFetch.push(msg.uid);
 								}
 							}
 
-							// --- Pass 2: fetch full source one message at a time for non-duplicate UIDs.
+							// --- Pass 2: fetch full source one message at a time for selected UIDs.
 							for (const uid of uidsToFetch) {
 								logger.debug(
 									{ mailboxPath, uid },
