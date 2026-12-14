@@ -1711,7 +1711,12 @@ export class IngestionService {
 						attachmentsSchema,
 						eq(emailAttachments.attachmentId, attachmentsSchema.id)
 					)
-					.where(inArray(emailAttachments.emailId, groupMatches.map((row) => row.id)));
+					.where(
+						inArray(
+							emailAttachments.emailId,
+							groupMatches.map((row) => row.id)
+						)
+					);
 				for (const row of existingAttachmentRows) {
 					const hashes = attachmentHashesByEmail.get(row.emailId) ?? [];
 					hashes.push(row.contentHashSha256);
@@ -1950,7 +1955,8 @@ export class IngestionService {
 			// Default mode: strip non-inline attachments from the .eml to avoid double-storing
 			// attachment data (attachments are stored separately).
 			const emlBuffer =
-				normalizedEmlBuffer ?? (await stripAttachmentsFromEml(rawEmlBuffer, email.receivedAt));
+				normalizedEmlBuffer ??
+				(await stripAttachmentsFromEml(rawEmlBuffer, email.receivedAt));
 			const {
 				storagePath: emailStoragePath,
 				hash: emailHash,

@@ -225,13 +225,7 @@ export class JmapConnector implements IEmailConnector {
 
 		if (storedState) {
 			try {
-				yield* this.fetchChanges(
-					accountId,
-					storedState,
-					pageSize,
-					mailboxes,
-					userEmail
-				);
+				yield* this.fetchChanges(accountId, storedState, pageSize, mailboxes, userEmail);
 				return;
 			} catch (error) {
 				// The server no longer keeps that state (RFC 8620 §5.2: kept at least 30 days

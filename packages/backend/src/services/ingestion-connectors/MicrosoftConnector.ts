@@ -624,10 +624,7 @@ export class MicrosoftConnector implements IEmailConnector {
 				response = await withRetry(
 					// isDraft rides along with the delta response, so no extra request is needed to
 					// tell an unsent draft from a real message.
-					() =>
-						this.request(requestUrl!)
-							.select('id,conversationId,isDraft')
-							.get(),
+					() => this.request(requestUrl!).select('id,conversationId,isDraft').get(),
 					isRetryableGraphError,
 					{ userEmail, folderId, call: 'messages/delta' }
 				);
