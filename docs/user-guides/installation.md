@@ -110,24 +110,25 @@ Here is a complete list of environment variables available for configuration:
 
 These variables are used by `docker-compose.yml` to configure the services.
 
-| Variable                           | Description                                                                                              | Default Value                                            |
-| ---------------------------------- | -------------------------------------------------------------------------------------------------------- | -------------------------------------------------------- |
-| `POSTGRES_DB`                      | The name of the PostgreSQL database.                                                                     | `open_archive`                                           |
-| `POSTGRES_USER`                    | The username for the PostgreSQL database.                                                                | `admin`                                                  |
-| `POSTGRES_PASSWORD`                | The password for the PostgreSQL database.                                                                | `password`                                               |
-| `DATABASE_URL`                     | The connection URL for the PostgreSQL database.                                                          | `postgresql://admin:password@postgres:5432/open_archive` |
-| `MEILI_MASTER_KEY`                 | The master key for Meilisearch.                                                                          | `aSampleMasterKey`                                       |
-| `MEILI_HOST`                       | The host for the Meilisearch service.                                                                    | `http://meilisearch:7700`                                |
-| `MEILI_INDEXING_BATCH`             | The number of email ids per indexing job. Queue granularity, not a memory setting.                       | `500`                                                    |
-| `MEILI_INDEXING_CHUNK`             | Documents built and sent to Meilisearch at a time. Lower this if the indexing worker runs out of memory. | `25`                                                     |
-| `INDEXING_MAX_TEXT_BYTES`          | Maximum extracted text kept per attachment and per email body, in bytes.                                 | `1000000`                                                |
-| `INDEXING_PARSE_TIMEOUT_MS`        | Base time to parse one email for indexing, plus 2 s per MB. A longer parse counts as a failed attempt.   | `60000`                                                  |
-| `INDEXING_WORKER_MAX_OLD_SPACE_MB` | Heap ceiling for the indexing worker, in MB.                                                             | `2048`                                                   |
-| `REDIS_HOST`                       | The host for the Valkey (Redis) service.                                                                 | `valkey`                                                 |
-| `REDIS_PORT`                       | The port for the Valkey (Redis) service.                                                                 | `6379`                                                   |
-| `REDIS_USER`                       | Redis username. Leave empty unless your Redis/Valkey has ACL users configured.                           |                                                          |
-| `REDIS_PASSWORD`                   | The password for the Valkey (Redis) service.                                                             | `defaultredispassword`                                   |
-| `REDIS_TLS_ENABLED`                | Enable or disable TLS for Redis.                                                                         | `false`                                                  |
+| Variable                           | Description                                                                                                                                                       | Default Value                                            |
+| ---------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------- |
+| `POSTGRES_DB`                      | The name of the PostgreSQL database.                                                                                                                              | `open_archive`                                           |
+| `POSTGRES_USER`                    | The username for the PostgreSQL database.                                                                                                                         | `admin`                                                  |
+| `POSTGRES_PASSWORD`                | The password for the PostgreSQL database.                                                                                                                         | `password`                                               |
+| `DATABASE_URL`                     | The connection URL for the PostgreSQL database.                                                                                                                   | `postgresql://admin:password@postgres:5432/open_archive` |
+| `MEILI_MASTER_KEY`                 | The master key for Meilisearch.                                                                                                                                   | `aSampleMasterKey`                                       |
+| `MEILI_HOST`                       | The host for the Meilisearch service.                                                                                                                             | `http://meilisearch:7700`                                |
+| `MEILI_INDEXING_BATCH`             | The number of email ids per indexing job. Queue granularity, not a memory setting.                                                                                | `500`                                                    |
+| `MEILI_INDEXING_CHUNK`             | Documents built and sent to Meilisearch at a time. Lower this if the indexing worker runs out of memory.                                                          | `25`                                                     |
+| `INDEXING_MAX_TEXT_BYTES`          | Maximum extracted text kept per attachment and per email body, in bytes.                                                                                          | `1000000`                                                |
+| `INDEXING_PARSE_TIMEOUT_MS`        | Base time to parse one email for indexing, plus 2 s per MB. A longer parse counts as a failed attempt.                                                            | `60000`                                                  |
+| `INDEXING_WORKER_MAX_OLD_SPACE_MB` | Heap ceiling for the indexing worker, in MB.                                                                                                                      | `2048`                                                   |
+| `SKIP_MIGRATIONS`                  | Set to `true` to stop a container from running database migrations on start. Used by `docker-compose.workers.yml`, where a dedicated `migrate` service runs them. | `false`                                                  |
+| `REDIS_HOST`                       | The host for the Valkey (Redis) service.                                                                                                                          | `valkey`                                                 |
+| `REDIS_PORT`                       | The port for the Valkey (Redis) service.                                                                                                                          | `6379`                                                   |
+| `REDIS_USER`                       | Redis username. Leave empty unless your Redis/Valkey has ACL users configured.                                                                                    |                                                          |
+| `REDIS_PASSWORD`                   | The password for the Valkey (Redis) service.                                                                                                                      | `defaultredispassword`                                   |
+| `REDIS_TLS_ENABLED`                | Enable or disable TLS for Redis.                                                                                                                                  | `false`                                                  |
 
 #### Storage Settings
 
@@ -244,6 +245,41 @@ docker compose pull
 # Restart the services with the new images
 docker compose up -d
 ```
+
+## Running the Workers in Separate Containers
+
+By default, the `open-archiver` container runs everything: the API, the frontend, the ingestion worker, the indexing worker, and the sync scheduler. That is the simplest setup and works well on a single server.
+
+For larger archives you can move the workers into their own containers and scale them independently of the web app. The repository ships an override file, `docker-compose.workers.yml`, that does this. Start the stack with both files:
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.workers.yml up -d
+```
+
+This runs the following containers from the same image:
+
+| Service            | What it runs                                                                    | Replicas     |
+| ------------------ | ------------------------------------------------------------------------------- | ------------ |
+| `migrate`          | Applies database migrations once, then exits. Every other service waits for it. | 1 (one-shot) |
+| `open-archiver`    | The API and the frontend only.                                                  | 1            |
+| `ingestion-worker` | Fetches email from your ingestion sources and stores it.                        | 1 or more    |
+| `indexing-worker`  | Extracts text and sends emails to Meilisearch.                                  | 1 or more    |
+| `sync-scheduler`   | Registers the periodic sync and index-reconcile jobs.                           | Exactly 1    |
+
+To add workers, scale the services. Jobs are shared between replicas automatically through Valkey:
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.workers.yml up -d \
+    --scale ingestion-worker=2 --scale indexing-worker=3
+```
+
+Things to keep in mind:
+
+- **Storage:** with `STORAGE_TYPE=local`, every worker mounts the same `archiver-data` volume as the web app, so all containers must run on the same host. To spread workers across several hosts, use [S3 storage](#storage-settings).
+- **Memory:** each worker replica uses its own memory budget. `INGESTION_WORKER_CONCURRENCY`, `INDEXING_WORKER_CONCURRENCY` and `INDEXING_WORKER_MAX_OLD_SPACE_MB` apply per replica.
+- **Health checks:** worker containers report `healthy` while their worker is consuming its queue. Run `docker compose -f docker-compose.yml -f docker-compose.workers.yml ps` to see this.
+- **Enterprise image:** set the `open-archiver` service's `command` in `docker-compose.workers.yml` to `["pnpm", "start:enterprise"]`.
+- **Updating:** pass both `-f` options to `docker compose pull` and `docker compose up -d` as well.
 
 ## Deploying on Coolify
 
