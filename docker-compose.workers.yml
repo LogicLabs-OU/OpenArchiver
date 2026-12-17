@@ -1,0 +1,106 @@
+# Runs the background workers in their own containers instead of inside the `open-archiver` one.
+#
+# Use it on top of the main file:
+#
+#   docker compose -f docker-compose.yml -f docker-compose.workers.yml up -d
+#
+# and scale the workers independently of the web app, for example:
+#
+#   docker compose -f docker-compose.yml -f docker-compose.workers.yml up -d \
+#       --scale ingestion-worker=2 --scale indexing-worker=3
+#
+# Every container uses the same image; only the command differs. Jobs are spread across worker
+# replicas by the queue in Valkey, so replicas need no further configuration. Keep `sync-scheduler`
+# at one replica: it only registers the repeatable jobs.
+#
+# Enterprise image: set the `open-archiver` command below to ["pnpm", "start:enterprise"].
+
+x-worker-common: &worker-common
+    image: logiclabshq/open-archiver:latest
+    restart: unless-stopped
+    env_file:
+        - .env
+    environment:
+        SKIP_MIGRATIONS: 'true'
+    # Ingestion writes archived mail to local storage and indexing reads it back, so with
+    # STORAGE_TYPE=local every worker must mount the same volume as the web app. With S3 storage
+    # the mount is unused and harmless. Across several hosts, use S3 storage.
+    volumes:
+        - 'archiver-data:${STORAGE_LOCAL_ROOT_PATH}'
+    depends_on:
+        migrate:
+            condition: service_completed_successfully
+        postgres:
+            condition: service_started
+        valkey:
+            condition: service_started
+        meilisearch:
+            condition: service_started
+    networks:
+        - open-archiver-net
+
+services:
+    # One-shot: applies database migrations, then exits. Everything else waits for it to succeed, so
+    # no container starts against an out-of-date schema and no two containers migrate at once.
+    migrate:
+        image: logiclabshq/open-archiver:latest
+        restart: 'no'
+        env_file:
+            - .env
+        # The image entrypoint runs the migrations (SKIP_MIGRATIONS is unset here); `true` then exits 0.
+        command: ['true']
+        depends_on:
+            - postgres
+        networks:
+            - open-archiver-net
+
+    # The web app: API and frontend only. The workers below replace the ones it would otherwise run.
+    open-archiver:
+        command: ['pnpm', 'start:oss']
+        environment:
+            SKIP_MIGRATIONS: 'true'
+        depends_on:
+            migrate:
+                condition: service_completed_successfully
+
+    ingestion-worker:
+        <<: *worker-common
+        command: ['node', 'packages/backend/dist/workers/ingestion.worker.js']
+        healthcheck:
+            test: ['CMD', 'node', 'packages/backend/dist/workers/healthcheck.js', 'ingestion']
+            interval: 60s
+            timeout: 10s
+            start_period: 60s
+            retries: 3
+
+    indexing-worker:
+        <<: *worker-common
+        command:
+            [
+                'node',
+                '--max-old-space-size=${INDEXING_WORKER_MAX_OLD_SPACE_MB:-2048}',
+                'packages/backend/dist/workers/indexing.worker.js',
+            ]
+        depends_on:
+            migrate:
+                condition: service_completed_successfully
+            postgres:
+                condition: service_started
+            valkey:
+                condition: service_started
+            meilisearch:
+                condition: service_started
+            tika:
+                condition: service_started
+        healthcheck:
+            test: ['CMD', 'node', 'packages/backend/dist/workers/healthcheck.js', 'indexing']
+            interval: 60s
+            timeout: 10s
+            start_period: 60s
+            retries: 3
+
+    sync-scheduler:
+        <<: *worker-common
+        command: ['node', 'packages/backend/dist/jobs/schedulers/sync-scheduler.js']
+        # Registers repeatable jobs and stays idle; it does not read storage.
+        volumes: []
