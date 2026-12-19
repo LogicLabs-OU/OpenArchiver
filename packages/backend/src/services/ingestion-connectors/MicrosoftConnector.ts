@@ -471,8 +471,7 @@ export class MicrosoftConnector implements IEmailConnector {
 	 */
 	public async *fetchEmails(
 		userEmail: string,
-		syncState?: SyncState | null,
-		checkDuplicate?: (messageId: string, internetMessageId?: string) => Promise<boolean>
+		syncState?: SyncState | null
 	): AsyncGenerator<EmailObject> {
 		// Looked up case-insensitively: the key was written from the user principal name, whose
 		// casing Graph reports as it was created, while `userEmail` now arrives normalized. A plain
@@ -503,8 +502,7 @@ export class MicrosoftConnector implements IEmailConnector {
 						userEmail,
 						folder.id,
 						folder.path,
-						this.newDeltaTokens[folder.id],
-						checkDuplicate
+						this.newDeltaTokens[folder.id]
 					);
 				}
 			}
@@ -614,8 +612,7 @@ export class MicrosoftConnector implements IEmailConnector {
 		userEmail: string,
 		folderId: string,
 		path: string,
-		deltaToken?: string,
-		checkDuplicate?: (messageId: string, internetMessageId?: string) => Promise<boolean>
+		deltaToken?: string
 	): AsyncGenerator<EmailObject> {
 		const initialUrl = `${this.mailboxPath(userEmail)}/mailFolders/${folderId}/messages/delta`;
 		let requestUrl: string | undefined = deltaToken || initialUrl;
@@ -626,16 +623,8 @@ export class MicrosoftConnector implements IEmailConnector {
 			try {
 				response = await withRetry(
 					// isDraft rides along with the delta response, so no extra request is needed to
-					// tell an unsent draft from a real message. internetMessageId is the RFC
-					// Message-ID, carried for the dedup pre-check: it is the key that still
-					// matches when the stored provider id is NULL (pre-migration rows) or stale
-					// (id re-keyed). A deltaLink minted before this select was added keeps its
-					// old field list until the folder rebuilds from initialUrl, so the field is
-					// treated as optional everywhere it is read.
-					() =>
-						this.request(requestUrl!)
-							.select('id,conversationId,isDraft,internetMessageId')
-							.get(),
+					// tell an unsent draft from a real message.
+					() => this.request(requestUrl!).select('id,conversationId,isDraft').get(),
 					isRetryableGraphError,
 					{ userEmail, folderId, call: 'messages/delta' }
 				);
@@ -670,18 +659,6 @@ export class MicrosoftConnector implements IEmailConnector {
 
 			for (const message of response.value) {
 				if (message.id && !message['@removed']) {
-					// Skip fetching raw content for already-imported messages
-					if (
-						checkDuplicate &&
-						(await checkDuplicate(message.id, message.internetMessageId ?? undefined))
-					) {
-						logger.debug(
-							{ messageId: message.id, userEmail },
-							'Skipping duplicate email (pre-check)'
-						);
-						continue;
-					}
-
 					const emailObject = await this.fetchMessageOrSkip(userEmail, message.id, path);
 					if (emailObject) {
 						emailObject.threadId = message.conversationId;

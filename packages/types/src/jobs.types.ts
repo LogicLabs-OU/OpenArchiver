@@ -200,9 +200,8 @@ export interface ICleanupDuplicatesResult {
 	 */
 	skippedProtected: number;
 	/**
-	 * Copies left in place because their stored content did not match the copy being kept. Two rows
-	 * can share a Message-ID and not be the same email — a reused id, or a draft later sent — and
-	 * collapsing those would lose a message rather than a duplicate.
+	 * Retained for response compatibility. Different-content rows are separate groups, not cleanup
+	 * candidates, so this is always zero.
 	 */
 	skippedContentDiffers: number;
 	/** Copies whose deletion was attempted and threw. Left in place; the sweep carries on. */

@@ -21,7 +21,6 @@ import {
 	max,
 	min,
 	notInArray,
-	or,
 	sql,
 	type SQL,
 } from 'drizzle-orm';
@@ -74,6 +73,7 @@ import { describeError } from '../helpers/describeError';
 import { quoteMeiliString } from '../helpers/meiliFilter';
 import { isIndexingWorkerAlive } from '../jobs/helpers/workerLiveness';
 import { buildReindexWhere } from '../jobs/helpers/indexBacklog';
+import { sameArchivedContent, sha256Hex } from '../helpers/duplicateContent';
 
 /** Placeholder used when an email has no parseable From address. sender_email is NOT NULL,
  * so inserting null (from a missing/unparseable sender, e.g. Exchange "Deleted Items"
@@ -1204,23 +1204,10 @@ export class IngestionService {
 	}
 
 	/**
-	 * Pre-fetch duplicate check to avoid unnecessary API calls during ingestion.
-	 * Checks both providerMessageId (for Google/Microsoft API IDs) and
-	 * messageIdHeader (for IMAP/PST/EML/Mbox RFC Message-IDs and pre-migration rows).
-	 *
-	 * `rawInternetMessageId` is the RFC 5322 Message-ID when the connector's listing already
-	 * carries it (Microsoft Graph's does). It is the key that stays valid when the provider's
-	 * own id has drifted: rows written before provider ids were stored hold NULL there, and
-	 * Graph re-keys messages on folder moves and re-keyed everything once on the switch to
-	 * immutable ids. Matching the header directly is what turns those from a full re-download
-	 * into a skip.
-	 *
-	 * SIDE EFFECT, deliberately here and not in processEmail: when the header matched but the
-	 * stored provider id is stale (NULL, or a different id for the same message), the row is
-	 * updated to the incoming id. Gate 1 in processEmail only runs when THIS check missed, so
-	 * a row this check keeps matching by header would otherwise never converge to the current
-	 * id format. One single-row indexed UPDATE, only on the paths that pass the header, so
-	 * IMAP/Google/file callers can never rewrite anything.
+	 * Pre-fetch duplicate check for providers whose message IDs identify immutable messages.
+	 * RFC Message-ID is deliberately not enough: it is sender-controlled and can be reused for
+	 * different content. Connectors that can report updates or only have a Message-ID must fetch
+	 * the MIME content and let processEmail compare its persisted content fingerprint.
 	 *
 	 * The check is scoped to a specific mailbox (userEmail) within the merge group.
 	 * This allows different mailbox owners to each get their own archived_emails row
@@ -1228,19 +1215,14 @@ export class IngestionService {
 	 * mailbox already has the email.
 	 */
 	public static async doesEmailExist(
-		rawMessageId: string,
+		rawProviderMessageId: string,
 		ingestionSourceId: string,
 		rawUserEmail: string,
-		knownGroupIds?: string[],
-		rawInternetMessageId?: string
+		knownGroupIds?: string[]
 	): Promise<boolean> {
-		// Bounded on the way in so this pre-fetch check compares against the same key processEmail
-		// stored. Without it an over-long id would look absent here and be downloaded again on
-		// every sync.
-		const messageId = IngestionService.boundMessageKey(rawMessageId);
-		const headerCandidate = rawInternetMessageId
-			? IngestionService.boundMessageKey(rawInternetMessageId)
-			: undefined;
+		// Bounded on the way in so this pre-fetch check compares against the same provider id
+		// processEmail stored. RFC Message-ID is never used here; it can be reused for new content.
+		const providerMessageId = IngestionService.boundMessageKey(rawProviderMessageId);
 		const userEmail = normalizeEmailAddress(rawUserEmail);
 		// The group is invariant for a whole mailbox job, so the caller resolves it once and passes
 		// it in. Without that this ran a SELECT for every message the connector offered — before the
@@ -1248,65 +1230,25 @@ export class IngestionService {
 		const groupIds = knownGroupIds ?? (await this.findGroupSourceIds(ingestionSourceId));
 		const sourceFilter = IngestionService.groupScopeFilter(groupIds);
 
-		const keyMatches = [
-			eq(archivedEmails.providerMessageId, messageId),
-			eq(archivedEmails.messageIdHeader, messageId),
-		];
-		if (headerCandidate) {
-			keyMatches.push(eq(archivedEmails.messageIdHeader, headerCandidate));
-		}
-
 		const existingEmail = await db.query.archivedEmails.findFirst({
-			where: and(sourceFilter, matchesMailbox(userEmail), or(...keyMatches)),
-			columns: { id: true, providerMessageId: true },
+			where: and(
+				sourceFilter,
+				matchesMailbox(userEmail),
+				eq(archivedEmails.providerMessageId, providerMessageId)
+			),
+			columns: { id: true },
 		});
-		if (!existingEmail) {
-			return false;
-		}
-
-		// The refresh described in the docblock. Restricted to callers that passed the header:
-		// that is what proves the incoming id is a provider id for this very message rather
-		// than a Message-ID (IMAP) or an id the row was never keyed by.
-		if (headerCandidate && existingEmail.providerMessageId !== messageId) {
-			await db
-				.update(archivedEmails)
-				.set({ providerMessageId: messageId })
-				.where(eq(archivedEmails.id, existingEmail.id));
-			logger.debug(
-				{ archivedEmailId: existingEmail.id, ingestionSourceId },
-				'Refreshed stale provider message id on dedup match'
-			);
-		}
-		return true;
-	}
-
-	/** Reads the Message-ID out of an .eml's header block, or undefined when it carries none. */
-	private static messageIdOfRawEml(eml: Buffer): string | undefined {
-		// Headers end at the first blank line; 64 KiB is far past any real header block and keeps
-		// a malformed file from being scanned in full.
-		const head = eml.subarray(0, Math.min(eml.length, 64 * 1024)).toString('latin1');
-		const headerBlock = head.split(/\r?\n\r?\n/, 1)[0];
-		// Unfolded: a continuation line starts with whitespace.
-		const match = headerBlock.match(/^message-id:[ \t]*((?:.|\r?\n[ \t])*)$/im);
-		return match ? match[1].replace(/\r?\n[ \t]+/g, ' ').trim() : undefined;
+		return Boolean(existingEmail);
 	}
 
 	/**
 	 * Writes an email's bytes without ever replacing what is already at the path, and reports
 	 * where they ended up together with the hash and size of that object.
 	 *
-	 * The path is derived from `email.id`, so two workers archiving the same message — a journal
-	 * report delivered twice, both copies racing the check-then-insert dedup — target one path.
-	 * An unconditional write let the second silently replace the first's bytes while both rows
-	 * kept the hash of what they had written; every row but the last writer's then failed its
-	 * integrity check against bytes that no longer existed.
-	 *
-	 * A path collision is not proof of the same message, though. `email.id` falls back to the
-	 * IMAP UID when a message has no Message-ID, and a UIDVALIDITY reset reassigns those, so a
-	 * different email can land on a taken path — as can a re-ingest after a purge that left the
-	 * file behind. Adopting blindly there would store one message under a row describing another,
-	 * and the integrity report would call it verified. So adoption requires the stored object to
-	 * carry the same Message-ID; anything else gets its own content-addressed path.
+	 * The path is derived from `email.id`, so retries and concurrent workers can collide. A path
+	 * collision is not proof of a duplicate: Message-ID can be reused and provider IDs can be
+	 * reassigned. Reuse is safe only after exact byte equality; otherwise the incoming bytes get a
+	 * separate content-addressed path.
 	 */
 	private async storeEmailOrAdopt(
 		storage: StorageService,
@@ -1316,22 +1258,17 @@ export class IngestionService {
 			messageId: string;
 			userEmail: string;
 			ingestionSourceId: string;
-			/** The incoming email's own Message-ID header, when it has one. */
-			messageIdHeader?: string;
 			/** sha256 of `content`, when the caller has already computed it. */
 			knownHash?: string;
 		}
 	): Promise<{ storagePath: string; hash: string; sizeBytes: number }> {
 		const hashOf = (buffer: Buffer): string =>
 			createHash('sha256').update(buffer).digest('hex');
+		const contentHash = context.knownHash ?? hashOf(content);
 
 		try {
 			await storage.put(emailPath, content, { overwrite: false });
-			return {
-				storagePath: emailPath,
-				hash: context.knownHash ?? hashOf(content),
-				sizeBytes: content.length,
-			};
+			return { storagePath: emailPath, hash: contentHash, sizeBytes: content.length };
 		} catch (error) {
 			if (!isStorageObjectExistsError(error)) {
 				throw error;
@@ -1341,51 +1278,55 @@ export class IngestionService {
 		// Read through StorageService, so these are the plaintext bytes — the same ones
 		// IntegrityService will hash when it verifies the row.
 		const stored = await streamToBuffer(await storage.get(emailPath));
-		const storedMessageId = IngestionService.messageIdOfRawEml(stored);
-		const incomingMessageId =
-			context.messageIdHeader ?? IngestionService.messageIdOfRawEml(content);
-
-		if (
-			storedMessageId &&
-			incomingMessageId &&
-			storedMessageId.trim() === incomingMessageId.trim()
-		) {
-			logger.warn(
-				{ ...context, storagePath: emailPath, knownHash: undefined },
-				'Archive file already existed at this path for the same message; adopting the stored bytes instead of overwriting them'
+		if (stored.equals(content)) {
+			logger.debug(
+				{ ...context, storagePath: emailPath },
+				'Archive path already contained identical bytes; reusing the stored object'
 			);
-			return {
-				storagePath: emailPath,
-				hash: hashOf(stored),
-				sizeBytes: stored.length,
-			};
+			return { storagePath: emailPath, hash: hashOf(stored), sizeBytes: stored.length };
 		}
 
-		// Different message, or one of the two has no Message-ID to compare. Give this content its
-		// own name. The suffix is the content hash, so a genuine retry of this same email lands on
-		// the same path and its EEXIST means byte-identical content — safe to adopt directly.
-		const contentHash = context.knownHash ?? hashOf(content);
-		const disambiguated = `${emailPath.replace(/\.eml$/, '')}-${contentHash.slice(0, 8)}.eml`;
+		// Put content-addressed files in the email directory rather than appending to the original
+		// filename; the full digest stays within the filesystem's per-component length limit.
+		const emailDirectory = emailPath.slice(0, emailPath.lastIndexOf('/') + 1);
+		const disambiguatedPath = `${emailDirectory}${contentHash}.eml`;
 		logger.warn(
-			{
-				...context,
-				storagePath: emailPath,
-				storedMessageId,
-				incomingMessageId,
-				disambiguatedPath: disambiguated,
-			},
-			'Archive path already held a different message; storing this one under a content-addressed path'
+			{ ...context, storagePath: emailPath, disambiguatedPath },
+			'Archive path already held different bytes; storing under a content-addressed path'
 		);
 
+		let contentAddressedPathExists = false;
 		try {
-			await storage.put(disambiguated, content, { overwrite: false });
+			await storage.put(disambiguatedPath, content, { overwrite: false });
 		} catch (error) {
 			if (!isStorageObjectExistsError(error)) {
 				throw error;
 			}
-			// Same content hash in the name, so the object there is these very bytes.
+			contentAddressedPathExists = true;
 		}
-		return { storagePath: disambiguated, hash: contentHash, sizeBytes: content.length };
+
+		if (!contentAddressedPathExists) {
+			return { storagePath: disambiguatedPath, hash: contentHash, sizeBytes: content.length };
+		}
+
+		const existingContentAddressed = await streamToBuffer(await storage.get(disambiguatedPath));
+		if (existingContentAddressed.equals(content)) {
+			return {
+				storagePath: disambiguatedPath,
+				hash: hashOf(existingContentAddressed),
+				sizeBytes: existingContentAddressed.length,
+			};
+		}
+
+		// A full SHA-256 path should be unique, but never trust the name instead of the bytes. If
+		// storage is corrupt or a hash collision occurs, preserve the incoming email at a unique path.
+		const collisionPath = `${emailDirectory}${contentHash}-${randomUUID()}.eml`;
+		logger.error(
+			{ ...context, disambiguatedPath, collisionPath },
+			'Content-addressed path contained different bytes; preserving the email under a unique path'
+		);
+		await storage.put(collisionPath, content, { overwrite: false });
+		return { storagePath: collisionPath, hash: contentHash, sizeBytes: content.length };
 	}
 
 	/**
@@ -1696,6 +1637,7 @@ export class IngestionService {
 		try {
 			// Read the raw bytes from the temp file written by the connector
 			const rawEmlBuffer = await readFile(email.tempFilePath);
+			const rawContentHashSha256 = sha256Hex(rawEmlBuffer);
 
 			// If this source is a child in a merge group, redirect all storage and DB
 			// ownership to the root source. Child sources are "assistants" — they fetch
@@ -1731,41 +1673,102 @@ export class IngestionService {
 			const groupIds = await this.resolveGroupSourceIds(source);
 			const groupSourceFilter = IngestionService.groupScopeFilter(groupIds);
 
-			// Gates 1 and 2 in one round trip. They ask the same index the same question and differ
-			// only by the mailbox predicate, so ordering this mailbox's row first answers both: if
-			// the row that comes back belongs to this mailbox it is gate 1, and if one exists at all
-			// but belongs to another mailbox it is gate 2. Two queries per email were one more than
-			// the question needed.
-			// Postgres both orders on and returns the mailbox predicate, so the answer to gate 1 is
-			// the one the database computed — not a second opinion formed in JavaScript, which
-			// would have to reproduce btrim's exact idea of whitespace to stay in agreement.
+			// Message-ID is only a candidate key. Load every row in the merge group because a sender
+			// can reuse an ID for different content, and the exact matching copy may not be the newest.
+			// Postgres computes the mailbox predicate so this comparison uses the same btrim semantics
+			// as the database query.
 			const isThisMailbox = sql<boolean>`${normalizedMailbox} = ${userEmail}`;
-			const groupMatch = await db.query.archivedEmails.findFirst({
+			const groupMatches = await db.query.archivedEmails.findMany({
 				where: and(eq(archivedEmails.messageIdHeader, messageId), groupSourceFilter),
 				columns: {
 					id: true,
 					storagePath: true,
 					storageHashSha256: true,
+					rawContentHashSha256: true,
 					sizeBytes: true,
 					hasAttachments: true,
 				},
 				extras: {
 					isThisMailbox: isThisMailbox.as('is_this_mailbox'),
 				},
-				orderBy: desc(isThisMailbox),
+				orderBy: [
+					desc(isThisMailbox),
+					desc(archivedEmails.archivedAt),
+					desc(archivedEmails.id),
+				],
 			});
 
-			// Gate 1: Per-mailbox duplicate check (idempotency guard for re-sync)
+			let normalizedEmlBuffer: Buffer | undefined;
+			const attachmentHashesByEmail = new Map<string, string[]>();
+			if (groupMatches.length > 0) {
+				const existingAttachmentRows = await db
+					.select({
+						emailId: emailAttachments.emailId,
+						contentHashSha256: attachmentsSchema.contentHashSha256,
+					})
+					.from(emailAttachments)
+					.innerJoin(
+						attachmentsSchema,
+						eq(emailAttachments.attachmentId, attachmentsSchema.id)
+					)
+					.where(
+						inArray(
+							emailAttachments.emailId,
+							groupMatches.map((row) => row.id)
+						)
+					);
+				for (const row of existingAttachmentRows) {
+					const hashes = attachmentHashesByEmail.get(row.emailId) ?? [];
+					hashes.push(row.contentHashSha256);
+					attachmentHashesByEmail.set(row.emailId, hashes);
+				}
+			}
+
+			const incomingAttachmentHashes = email.attachments.map((attachment) =>
+				sha256Hex(attachment.content)
+			);
+			if (
+				!effectiveSource.preserveOriginalFile &&
+				email.attachments.length === 0 &&
+				groupMatches.some((row) => !row.rawContentHashSha256 && !row.hasAttachments)
+			) {
+				// Legacy attachment-free rows retain the original EML bytes. Attachment-bearing legacy
+				// rows cannot prove repeated-part multiplicity and are never collapsed by fallback.
+				normalizedEmlBuffer = await stripAttachmentsFromEml(rawEmlBuffer, email.receivedAt);
+			}
+			const incomingStoredContentHash = effectiveSource.preserveOriginalFile
+				? rawContentHashSha256
+				: normalizedEmlBuffer
+					? sha256Hex(normalizedEmlBuffer)
+					: '';
+
+			const groupMatch = groupMatches.find((candidate) =>
+				sameArchivedContent(
+					{
+						rawContentHash: candidate.rawContentHashSha256,
+						storedContentHash: candidate.storageHashSha256,
+						attachmentHashes: attachmentHashesByEmail.get(candidate.id) ?? [],
+						hasAttachments: candidate.hasAttachments,
+					},
+					{
+						rawContentHash: rawContentHashSha256,
+						storedContentHash: incomingStoredContentHash,
+						attachmentHashes: incomingAttachmentHashes,
+						hasAttachments: email.attachments.length > 0,
+					}
+				)
+			);
+
+			// Only identical content in this mailbox is an idempotent retry.
 			if (groupMatch?.isThisMailbox) {
 				logger.debug(
 					{ messageId, userEmail, ingestionSourceId: source.id },
-					'Skipping duplicate email (same mailbox already has this email)'
+					'Skipping identical email (same mailbox already has this content)'
 				);
 				return null;
 			}
 
-			// Gate 2: Another mailbox in the group already has this email. Skip the file write and
-			// create a reference row sharing the existing storagePath and storageHashSha256.
+			// A different mailbox may share the physical file only after complete content matches.
 			const existingGroupEmail = groupMatch;
 
 			if (existingGroupEmail) {
@@ -1791,6 +1794,7 @@ export class IngestionService {
 						// Re-use existing physical file and hash
 						storagePath: existingGroupEmail.storagePath,
 						storageHashSha256: existingGroupEmail.storageHashSha256,
+						rawContentHashSha256,
 						sizeBytes: existingGroupEmail.sizeBytes,
 						hasAttachments: existingGroupEmail.hasAttachments,
 						// The delivering source, NOT effectiveSource. How a message was captured is
@@ -1861,7 +1865,7 @@ export class IngestionService {
 			// including attachments is preserved in the single .eml file.
 			// Use the root (effectiveSource) compliance mode as authoritative.
 			if (effectiveSource.preserveOriginalFile) {
-				const emailHash = createHash('sha256').update(rawEmlBuffer).digest('hex');
+				const emailHash = rawContentHashSha256;
 
 				// Hash-level deduplication within the root source — catches emails
 				// with different or missing Message-IDs that are byte-identical.
@@ -1910,7 +1914,6 @@ export class IngestionService {
 						messageId,
 						userEmail,
 						ingestionSourceId: effectiveSource.id,
-						messageIdHeader: IngestionService.messageIdHeaderOf(email),
 						knownHash: emailHash,
 					}));
 				}
@@ -1934,6 +1937,7 @@ export class IngestionService {
 						},
 						storagePath,
 						storageHashSha256: storedHash,
+						rawContentHashSha256,
 						sizeBytes: storedSize,
 						hasAttachments: email.attachments.length > 0,
 						// Delivering source, not the merge root — see the reference-row insert above.
@@ -1950,7 +1954,9 @@ export class IngestionService {
 
 			// Default mode: strip non-inline attachments from the .eml to avoid double-storing
 			// attachment data (attachments are stored separately).
-			const emlBuffer = await stripAttachmentsFromEml(rawEmlBuffer, email.receivedAt);
+			const emlBuffer =
+				normalizedEmlBuffer ??
+				(await stripAttachmentsFromEml(rawEmlBuffer, email.receivedAt));
 			const {
 				storagePath: emailStoragePath,
 				hash: emailHash,
@@ -1959,7 +1965,6 @@ export class IngestionService {
 				messageId,
 				userEmail,
 				ingestionSourceId: effectiveSource.id,
-				messageIdHeader: IngestionService.messageIdHeaderOf(email),
 			});
 
 			const [archivedEmail] = await db
@@ -1981,6 +1986,7 @@ export class IngestionService {
 					},
 					storagePath: emailStoragePath,
 					storageHashSha256: emailHash,
+					rawContentHashSha256,
 					sizeBytes: emailSize,
 					hasAttachments: email.attachments.length > 0,
 					// Delivering source, not the merge root — see the reference-row insert above.

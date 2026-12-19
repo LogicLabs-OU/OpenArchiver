@@ -1,0 +1,1 @@
+ALTER TABLE "archived_emails" ADD COLUMN "raw_content_hash_sha256" text;

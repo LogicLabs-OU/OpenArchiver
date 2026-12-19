@@ -48,13 +48,11 @@ export interface IEmailConnector {
 		userEmail: string,
 		syncState?: SyncState | null,
 		/**
-		 * Pre-download duplicate check. `messageId` is the connector's own id for the
-		 * message; `internetMessageId` is the RFC 5322 Message-ID when the listing already
-		 * carries it (Microsoft Graph does). The second key is what keeps the check working
-		 * when the provider's id for an already-archived message has changed — Graph ids do
-		 * that on folder moves and did it wholesale on the switch to immutable ids.
+		 * Optional fast path for immutable provider IDs that identify an unchanged message.
+		 * Never pass an RFC Message-ID or an updateable provider ID here; those require fetching
+		 * MIME content and comparing the archived content fingerprint.
 		 */
-		checkDuplicate?: (messageId: string, internetMessageId?: string) => Promise<boolean>
+		checkDuplicate?: (providerMessageId: string) => Promise<boolean>
 	): AsyncGenerator<EmailObject | null>;
 	getUpdatedSyncState(userEmail?: string): SyncState;
 	listAllUsers(): AsyncGenerator<MailboxUser>;
