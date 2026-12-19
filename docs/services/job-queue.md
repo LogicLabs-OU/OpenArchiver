@@ -56,7 +56,7 @@ When a stale session is detected:
 2. The session row is deleted.
 3. On the next scheduler tick, the source is picked up as an `error` source and a new `continuous-sync` job is dispatched.
 
-Already-ingested emails from the partial sync are preserved. The next sync skips them via duplicate detection (`checkDuplicate()`).
+Already-ingested emails from the partial sync are preserved. On retry, an email may be skipped before download when it has a stable provider-specific ID. Otherwise, rows matching its RFC `Message-ID` are compared by content before it is treated as a duplicate; identifier equality alone is not sufficient.
 
 ## Configuration
 
@@ -80,7 +80,7 @@ Two settings, one across mailboxes and one within a mailbox, and they multiply.
 
 `INGESTION_EMAIL_CONCURRENCY` is how many emails one mailbox archives at the same time. Archiving an email is a download followed by a storage write and a handful of database writes; run strictly one at a time, the connector idles through every write and the writes idle through every download. This overlaps them, and it is the setting to raise when a single large mailbox is the thing taking all night.
 
-Deduplication stays correct regardless of the value: messages sharing a Message-ID are serialised within the mailbox, so the check-then-insert dedup gate never runs against itself. Sources with **Preserve Original File** (GoBD) enabled also dedup on a content hash, which is what catches byte-identical messages whose Message-ID is missing — those have no shared key to serialise on, so in that mode every message without a Message-ID is processed one at a time instead.
+Serializing messages with the same deduplication key prevents concurrent check-then-insert races, but the key alone does not establish that their content is identical. Ingestion compares the content fingerprints of same-identifier candidates before skipping a message, so a reused Message-ID with changed content is retained. Sources with **Preserve Original File** (GoBD) enabled also compare the raw MIME content hash, which can identify byte-identical messages even when their Message-ID is missing or different. In that mode, messages without a Message-ID are processed one at a time because they share a serialization key.
 
 The two multiply for memory: a worker can hold `INGESTION_WORKER_CONCURRENCY` × `INGESTION_EMAIL_CONCURRENCY` emails' attachment buffers at once, and unlike the indexing worker this process runs without a heap ceiling. Raise in small steps.
 
@@ -106,5 +106,5 @@ When raising concurrency, raise the heap ceiling or lower the chunk to match the
 ## Resilience
 
 - **Job retries:** All jobs are configured with 5 retry attempts using exponential backoff (starting at 1 second). This handles transient API failures from email providers.
-- **Worker crash recovery:** BullMQ detects stalled jobs (no heartbeat within `lockDuration`) and re-queues them automatically. On retry, already-processed emails are skipped via `checkDuplicate()`.
+- **Worker crash recovery:** BullMQ detects stalled jobs (no heartbeat within `lockDuration`) and re-queues them automatically. On retry, stable provider IDs can avoid a re-download. For other messages, rows with a matching RFC `Message-ID` are checked against stored content before deduplication; a matching ID alone does not discard changed content.
 - **Partial sync recovery:** Stale session detection handles the case where a worker crashes mid-dispatch, leaving some mailboxes never enqueued. The source is reset to `error` and the next scheduler tick retries the full sync.

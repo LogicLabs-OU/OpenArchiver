@@ -22,9 +22,9 @@ Unsent drafts from live mailboxes — Google Workspace, Microsoft 365, IMAP and 
 
 Google replaces the underlying message on every save, so each auto-save arrives as a new message with new identifiers. Archived, they accumulate: one email that is still being written can leave a dozen copies behind, plus one more when it is finally sent.
 
-Many IMAP servers do the opposite and keep a single Message-ID from the first save through to the sent message. The draft is archived first, and the message that was actually sent is then taken for a duplicate of it — so the archive keeps an unfinished body and never learns what was really sent.
+Some IMAP servers reuse the same Message-ID from the first draft through to the sent copy. A Message-ID match alone is not treated as proof of a duplicate: ingestion compares message content, so a changed sent version is retained instead of being discarded as the earlier draft.
 
-Set `ARCHIVE_DRAFTS=true` if you need drafts kept. Note that both behaviours above come back with it.
+Set `ARCHIVE_DRAFTS=true` if you need drafts kept. Providers that assign new identifiers to each auto-save, such as Google Workspace, can still produce multiple archived draft versions.
 
 **File imports are not affected.** A PST, EML or mbox file is a snapshot you chose to hand over, and it is imported once rather than polled, so neither problem applies. Everything in the file is archived, drafts included, whatever `ARCHIVE_DRAFTS` is set to.
 

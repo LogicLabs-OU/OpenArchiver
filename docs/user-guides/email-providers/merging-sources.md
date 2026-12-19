@@ -65,7 +65,9 @@ When you trigger **Force Sync** on a root source, the system also queues a sync 
 
 ## Deduplication Across the Group
 
-When ingesting emails, duplicate detection covers the **entire merge group**. If the same email (matched by its RFC `Message-ID` header or provider-specific ID) already exists anywhere in the group, it is skipped and not stored again.
+When ingesting emails, duplicate detection covers the **entire merge group**, but an identifier alone does not prove that two messages are identical. An RFC `Message-ID` is used to find candidate rows; ingestion compares the available content fingerprints before skipping a message or reusing its stored file. If a sender reuses a `Message-ID` for changed content, both messages are retained. Pre-fetch skips are limited to stable provider-specific IDs.
+
+Older standard EML rows may not have a fingerprint of the original MIME message. If such a row has attachments, a re-import can create an additional row rather than risk treating uncertain legacy data as a proven duplicate.
 
 ## Preserve Original File (GoBD Compliance) and Merged Sources
 
