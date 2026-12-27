@@ -395,7 +395,16 @@ export class JmapConnector implements IEmailConnector {
 				if (isDraft && !config.ingestion.archiveDrafts) {
 					continue;
 				}
-				if (checkDuplicate && (await checkDuplicate(email.id, email.messageId?.[0]))) {
+				// JMAP strips the angle brackets off a Message-ID (RFC 8621 §4.1.2.5), while the
+				// archive stores the header value with them.
+				const bareMessageId = email.messageId?.[0];
+				if (
+					checkDuplicate &&
+					(await checkDuplicate(
+						email.id,
+						bareMessageId ? `<${bareMessageId}>` : undefined
+					))
+				) {
 					continue;
 				}
 				yield await this.fetchMessageOrSkip(email, kept, isDraft, userEmail);
